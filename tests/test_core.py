@@ -463,6 +463,14 @@ class RefuseTests(BookCase):
         self.existing_output()
         open(os.path.join(self.dir, "notes.txt"), "w").close()
         self.assertEqual(core.collect_books([self.dir, self.book]), [self.book])
+        alone = os.path.join(self.dir, "Alone")
+        os.mkdir(alone)
+        single = os.path.join(alone, "Real name.mp3")
+        open(single, "wb").close()
+        self.assertEqual(core.collect_books([alone]), [single])     # not named after the folder
+        cleaned = os.path.join(alone, "CLEANED_Real name.m4b")
+        self.assertEqual(core.original_of(cleaned), single)
+        self.assertEqual(core.add_chapters(single, [(0, "x")], TOOLS).status, "FAIL")   # never an original
 
     def test_disk_full(self):
         self.existing_output()

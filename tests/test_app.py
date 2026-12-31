@@ -82,6 +82,10 @@ class WindowTests(unittest.TestCase):
         self.addCleanup(self.close)
         self.wait(lambda: self.app.tools)
 
+    def add(self, *paths):
+        self.app.add_paths(paths)
+        self.wait(lambda: all(b.checked for b in self.app.books))
+
     def close(self):
         folder = self.app.preview_dir
         self.app._on_close()
@@ -102,7 +106,7 @@ class WindowTests(unittest.TestCase):
         a = self.app
         with open(os.path.join(self.books, "CLEANED_Old.m4b"), "wb") as f:
             f.write(b"x")
-        a.add_paths([self.books, self.book])
+        self.add(self.books, self.book)
         self.assertEqual([b.path for b in a.books], [self.book])
         a.start()
         self.assertTrue(a.busy())
@@ -127,7 +131,7 @@ class WindowTests(unittest.TestCase):
 
     def test_cancel(self):
         a = self.app
-        a.add_paths([self.book])
+        self.add(self.book)
         slow = core.clean_filters(core.Options()) + ",arealtime=speed=4"
         with mock.patch.object(core, "clean_filters", return_value=slow):
             a.apply_preset("Clean only")
@@ -159,7 +163,7 @@ class WindowTests(unittest.TestCase):
 
     def pick_chapters_book(self):
         a = self.app
-        a.add_paths([self.book])
+        self.add(self.book)
         a.show_page("chapters")
         self.wait(lambda: a.ch_length)
         return a
@@ -186,14 +190,35 @@ class WindowTests(unittest.TestCase):
             a.start()
             self.wait(lambda: not a.busy())
             self.assertEqual(a.books[0].status, "PASS", a.log_box.get("1.0", "end"))
-            return [c.title for c in core.probe(out, a.tools, core.Runner()).chapters]
+            return titles(out)
+
+        def titles(path):
+            return [c.title for c in core.probe(path, a.tools, core.Runner()).chapters]
         self.assertEqual(run(), ["Start é", "Middle", "End"])
-        # New titles on a finished book: only the chapters are replaced.
+        # New titles on a finished book go straight into it, even with the skip box unticked.
+        a.v_skip.set(False)
         sound = test_core.audio_md5(out)
         a.ch_rows[1]["title"].set("Centre")
         a.use_chapters()
-        self.assertEqual(run(), ["Start é", "Centre", "End"])
+        self.wait(lambda: not a.busy())
+        self.assertIn("Done.", a.ch_lbl.cget("text"))
+        self.assertEqual(titles(out), ["Start é", "Centre", "End"])
         self.assertEqual(test_core.audio_md5(out), sound)
+        self.assertEqual(a.books[0].status, "PASS")
+        # Picking the CLEANED_ file itself shows the same list and works too.
+        a._pick_chapter_book(out)
+        self.wait(lambda: a.ch_length)
+        self.assertEqual([r["title"].get() for r in a.ch_rows], ["Start é", "Centre", "End"])
+        a.ch_rows[1]["title"].set("Heart")
+        a.use_chapters()
+        self.wait(lambda: not a.busy())
+        self.assertEqual(titles(out), ["Start é", "Heart", "End"])
+        self.assertEqual(test_core.audio_md5(out), sound)
+        self.assertEqual(len(store.load_chapters()), 1)
+        self.assertEqual(a._chosen(self.book)[1][1], "Heart")
+        self.assertEqual([b.path for b in a.books], [self.book])
+        a._pick_chapter_book(self.book)
+        self.wait(lambda: a.ch_length)
         a._own_chapters()
         self.wait(lambda: len(a.ch_rows) == test_core.CHAPTERS)
         self.assertEqual(store.load_chapters(), {})
@@ -216,6 +241,53 @@ class WindowTests(unittest.TestCase):
         with mock.patch.object(app_messagebox(), "askyesnocancel", return_value=None):
             a.find_chapters()                # no speech model yet, and the download was turned down
         self.assertFalse(a.busy())
+
+    def test_start_asks_about_missing_chapters(self):
+        import app
+        a = self.app
+        bare = [os.path.join(self.books, n) for n in ("Bare 1.m4b", "Bare 2.m4b")]
+        for path in bare:
+            core._run_ffmpeg([a.tools.ffmpeg, "-v", "error", "-i", self.book, "-map", "0:a", "-map_chapters", "-1",
+                              "-c", "copy", path], core.Runner(), "test")
+        found = [finder.Found(0, "Chapter 1"), finder.Found(60, "Chapter 2")]
+        with mock.patch.object(app, "ASK_CHAPTERS_FROM", 60), \
+                mock.patch.object(updater, "model_path", return_value="model"), \
+                mock.patch.object(finder, "has_speech", return_value=True), \
+                mock.patch.object(finder, "find", return_value=found) as find, \
+                mock.patch.object(app.messagebox, "askyesnocancel", return_value=None) as ask:
+            a.add_paths([self.book, *bare])
+            a.start()                      # still looking the books up: it waits, then asks
+            self.wait(lambda: ask.called)
+            self.assertIn("Bare 2.m4b", ask.call_args[0][1])
+            self.assertNotIn("One.m4b", ask.call_args[0][1])
+            self.assertFalse(a.busy())     # "Cancel" does nothing
+            ask.return_value = True
+            a.start()
+            for n, button in enumerate(("Use these, next book", "Use these and start")):
+                self.wait(lambda: find.call_count == n + 1 and not a.busy() and a.ch_rows)
+                self.assertEqual(a.current_page, "chapters")
+                self.assertEqual(a.ch_book, bare[n])
+                self.assertEqual(a.btn_use.cget("text"), button)
+                a.use_chapters()
+            self.assertTrue(a.busy())
+            self.assertEqual(a.current_page, "run")
+            self.wait(lambda: not a.busy())
+            self.assertEqual([b.status for b in a.books], ["PASS"] * 3, a.log_box.get("1.0", "end"))
+            self.assertEqual(ask.call_count, 2)
+            for path in bare:
+                out = core.probe(core.output_path(path, a.options()), a.tools, core.Runner())
+                self.assertEqual([c.title for c in out.chapters], ["Chapter 1", "Chapter 2"])
+            # "No" cleans it without chapters, and is not asked again.
+            a.clear_books()
+            a.chosen.clear()
+            self.add(bare[0])
+            a.v_skip.set(False)
+            ask.return_value = False
+            for _ in range(2):
+                a.start()
+                self.assertTrue(a.busy())
+                self.wait(lambda: not a.busy())
+            self.assertEqual(ask.call_count, 3)
 
     def test_presets_and_options(self):
         a = self.app

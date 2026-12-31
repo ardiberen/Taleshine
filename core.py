@@ -900,8 +900,10 @@ def collect_books(paths):
             for folder, dirs, names in os.walk(p):
                 dirs.sort(key=_natural)
                 files = [n for n in sorted(names, key=_natural) if not is_ours(n)]
-                if folder_parts(folder):
-                    books.append(folder)
+                parts = folder_parts(folder)
+                if parts:
+                    # A lone MP3 is a book by itself, named after the file and not the folder.
+                    books.append(parts[0] if len(parts) == 1 else folder)
                     dirs[:] = [d for d in dirs if not DISC_FOLDER.fullmatch(d)]
                 else:
                     books += [os.path.join(folder, n) for n in files if n.lower().endswith(MP4_TYPES)]
@@ -1002,13 +1004,22 @@ def _swap_in(staged, final):
             time.sleep(0.3)
 
 
+def original_of(path):
+    """The original that a CLEANED_ file was made from, if it is in the same folder, or ""."""
+    folder, name = os.path.split(path)
+    name = os.path.splitext(name[len(PREFIX):])[0]
+    if os.path.basename(folder).lower() == name.lower() and folder_parts(folder):
+        return folder
+    stem = os.path.join(folder, name)
+    return next((stem + e for e in (".m4b", ".m4a", ".mp3") if os.path.isfile(stem + e)), "")
+
+
 def check_input(path):
     """Raises CleanerError if this file must not be processed."""
     name = os.path.basename(path)
     folder = os.path.dirname(path)
     if name.lower().startswith(PREFIX.lower()):
-        stem = os.path.join(folder, os.path.splitext(name[len(PREFIX):])[0])
-        original = next((stem + e for e in (".m4b", ".m4a", ".mp3") if os.path.isfile(stem + e)), "")
+        original = original_of(path)
         if original:
             raise CleanerError("%s is already cleaned. Use the original instead: %s"
                                % (name, original))
@@ -1035,15 +1046,57 @@ def process_book(original, options, tools, runner=None, log=None, progress=None,
 
     log(text) and progress(fraction 0-1, text) may be called from worker threads.
     """
+    return _guarded(original, runner, log, progress, lambda original, *rest: _process(
+        original, options, tools, *rest, chapters))
+
+
+def add_chapters(finished, chapters, tools, runner=None, log=None, progress=None):
+    """Put a chapter list on a finished CLEANED_ file. The sound is copied, never encoded again.
+
+    Needs no original. The new file is checked before it replaces the old one. Returns a Result.
+    """
+    return _guarded(finished, runner, log, progress, lambda finished, *rest: _add_chapters(
+        finished, chapters, tools, *rest))
+
+
+def _add_chapters(finished, chapters, tools, runner, log, progress, result, leftovers):
+    if not is_ours(finished):
+        raise CleanerError("Only a %s file can be changed, never an original." % PREFIX)
+    info = probe(finished, tools, runner)
+    set_chapters(info, chapters)
+    folder = os.path.dirname(finished)
+    result.size_before, result.runtime_before = os.path.getsize(finished), info.duration
+    check_disk_space([(folder, result.size_before * 1.05 + 50e6)])
+    work_dir = tempfile.mkdtemp(prefix="abclean_")
+    leftovers.append(work_dir)
+    staged = os.path.join(folder, STAGED_PREFIX + uuid.uuid4().hex[:8] + ".tmp.m4b")
+    leftovers.append(staged)
+    log("Adding %d chapters to %s (the sound is not touched)" % (len(info.chapters), os.path.basename(finished)))
+    rewrite_chapters(finished, info.chapters, staged, work_dir, tools, runner,
+                     lambda s: progress(min(s / info.duration, 1) * 0.1, "Adding chapters"))
+    issues, result.runtime_after = verify(info, staged, RUNTIME_TOLERANCE_SINGLE, tools, runner,
+                                          lambda f: progress(0.1 + min(f, 1.0) * 0.89, "Checking the file"))
+    if issues:
+        result.issues += issues
+        return
+    result.size_after = os.path.getsize(staged)
+    runner.check()
+    _swap_in(staged, finished)
+    result.output, result.status = finished, "PASS"
+    progress(1.0, "Done")
+
+
+def _guarded(path, runner, log, progress, work):
+    """Runs one job on a book: turns errors into a Result and removes temporary files."""
     runner = runner or Runner()
     log = log or (lambda text: None)
     progress = progress or (lambda fraction, text: None)
-    original = os.path.abspath(original)
+    original = os.path.abspath(path)
     result = Result(source=original)
     began = time.monotonic()
     leftovers = []
     try:
-        _process(original, options, tools, runner, log, progress, result, leftovers, chapters)
+        work(original, runner, log, progress, result, leftovers)
     except Cancelled:
         result.status = "CANCELLED"
     except Exception as e:

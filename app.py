@@ -45,6 +45,7 @@ PREVIEW_SECONDS = 30
 RESULTS_SHOWN = 40
 CHAPTER_ROWS = 250
 CLIP_SECONDS = 8
+ASK_CHAPTERS_FROM = 30 * 60    # seconds; shorter books are not asked about when they have no chapters
 STATUS_COLORS = {"PASS": ui.OK, "SKIPPED": ui.MUTED, "FAIL": ui.ERROR, "CANCELLED": ui.WARN}
 
 
@@ -91,6 +92,8 @@ class Book:
         self.loudness = None
         self.files = 1
         self.checked = False       # length and loudness were looked up
+        self.chapters = None       # how many the original has; None if unknown
+        self.no_chapters = False   # the user chose to clean it without any
         self.label = self.bar = self.remove = self.detail = None
 
 
@@ -135,6 +138,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.gain_cache = {}
         self.chosen = store.load_chapters()      # book path -> chapter list made on the Chapters page
         self.ch_book, self.ch_rows, self.ch_length = "", [], 0.0
+        self.ch_todo = []          # books whose chapters are being checked before a run
+        self.start_waiting = False # Start was pressed while books were still being looked up
 
         self._init_vars()
         self._build()
@@ -541,6 +546,9 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
     def _scan_books(self):
         """Look up runtime and loudness of new books in the background (about a second each)."""
         todo = [b for b in self.books if not b.checked]
+        if not todo and self.start_waiting:
+            self.start_waiting = False
+            self.start()
         if self.scanning or not self.tools or not todo:
             return
         book, tools, runner = todo[0], self.tools, self.scan_runner
@@ -549,7 +557,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             length, loudness = 0.0, None
             try:
                 info = core.open_book(book.path, tools, runner)
-                length, book.files = info.duration, len(info.parts)
+                length, book.files, book.chapters = info.duration, len(info.parts), len(info.chapters)
                 loudness = core.measure_loudness(info.parts, length, tools, runner)
             except (core.CleanerError, core.Cancelled):
                 pass        # the run itself reports what is wrong with a book
@@ -574,11 +582,14 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                 book.loudness, round(self.v["target_lufs"].get(), 1))))
         if self._chosen(book.path):
             parts.append("%d chapters chosen" % len(self._chosen(book.path)))
+        elif self._lacks_chapters(book):
+            parts.append("no chapters")
         book.detail.configure(text="   •   ".join(parts + [os.path.dirname(book.path)]))
 
     def clear_books(self):
         if not self.busy():
             self.books = []
+            self.start_waiting = False
             self._refresh_queue()
             self.progress.set(0)
             self.status_lbl.configure(text="Ready.", text_color=ui.MUTED)
@@ -649,7 +660,9 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         ready = not busy and self.tools and self.ch_length
         for b in (self.btn_find, self.btn_paste, self.btn_add_row):
             b.configure(state="normal" if ready else "disabled")
-        self.btn_use.configure(state="normal" if ready and self.ch_rows else "disabled")
+        self.btn_use.configure(state="normal" if ready and self.ch_rows else "disabled",
+                               text="Use these chapters" if self.ch_book not in self.ch_todo
+                               else "Use these, next book" if len(self.ch_todo) > 1 else "Use these and start")
         self.btn_own.configure(state="normal" if ready and self._chosen(self.ch_book) else "disabled")
         self.btn_ch_stop.configure(state="normal" if busy else "disabled")
         mode = self.v["volume_mode"].get()
@@ -676,6 +689,29 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                 "would replace the other in the output folder:\n\n" + "\n".join(clashes[:5])
                 + "\n\nRun them separately, or set the output to '%s'." % BESIDE, parent=self)
             return
+        if not all(b.checked for b in todo):
+            self.start_waiting = True        # _scan_books presses Start again
+            self.status_lbl.configure(text="Looking at the books first…", text_color=ui.MUTED)
+            self._scan_books()
+            return
+        self.ch_todo = []
+        lacking = [b for b in todo if self._lacks_chapters(b) and not b.no_chapters and not self._chosen(b.path)]
+        if lacking and not o.repair_only:
+            names = "\n".join(os.path.basename(b.path) for b in lacking[:5])
+            if len(lacking) > 5:
+                names += "\nand %d more" % (len(lacking) - 5)
+            answer = messagebox.askyesnocancel(
+                ui.APP_NAME, "No chapters in:\n\n%s\n\nFind them now? You can check the list before cleaning "
+                "starts.\n\nNo = clean without chapters." % names, parent=self)
+            if answer is None:
+                self.status_lbl.configure(text="Ready.", text_color=ui.MUTED)
+                return
+            if answer:
+                self.ch_todo = [b.path for b in lacking]
+                self._next_chapter_book()
+                return
+            for b in lacking:
+                b.no_chapters = True
         self.persist()
         for b in todo:
             b.status = "Waiting"
@@ -694,6 +730,26 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                                              {b.path: self._chosen(b.path) for b in todo}),
                                        daemon=True)
         self.worker.start()
+
+    @staticmethod
+    def _lacks_chapters(book):
+        return book.chapters is not None and book.chapters < 2 and book.length >= ASK_CHAPTERS_FROM
+
+    def _next_chapter_book(self):
+        """Before a run: check the chapters of the next book that has none, or start if all are done."""
+        queued = [b.path for b in self.books]
+        self.ch_todo = [p for p in self.ch_todo if p in queued and not self._chosen(p)]
+        if not self.ch_todo:
+            self.show_page("run")
+            self.start()
+            return
+        path = self.ch_todo[0]
+        if path == self.ch_book and self.ch_rows:      # a list is already there, maybe edited
+            self._say_chapters("Check the list, then press the blue button below.")
+            self._refresh_enabled()
+        else:
+            self._pick_chapter_book(path, find=True)
+        self.show_page("chapters")
 
     def _run_books(self, todo, options, tools, runner, skip, chosen):
         """Worker thread. Only touches the window through self.q."""
@@ -761,11 +817,14 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         book.status = result.status
         self._show_book(book)
         if result.status != "CANCELLED":
-            self.history.insert(0, dict(asdict(result), when=time.strftime("%Y-%m-%d %H:%M")))
-            try:
-                store.save_history(self.history)
-            except OSError as e:
-                self.log("Could not save the results list: %s" % e, "warn")
+            self._remember(result)
+
+    def _remember(self, result):
+        self.history.insert(0, dict(asdict(result), when=time.strftime("%Y-%m-%d %H:%M")))
+        try:
+            store.save_history(self.history)
+        except OSError as e:
+            self.log("Could not save the results list: %s" % e, "warn")
 
     def _run_done(self, todo, cancelled):
         self.runner = None
@@ -1160,7 +1219,14 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.ch_box.grid_columnconfigure(2, weight=1)
 
     def _chosen(self, path):
-        return self.chosen.get(os.path.normcase(path)) if path else None
+        return next((self.chosen[k] for k in self._chapter_keys(path) if k in self.chosen), None)
+
+    def _chapter_keys(self, path):
+        """A book and its finished copy share one chapter list, whichever of them was picked."""
+        if not path:
+            return []
+        other = core.original_of(path) if core.is_ours(path) else core.output_path(path, self.options())
+        return [os.path.normcase(p) for p in (path, other) if p]
 
     def _say_chapters(self, text, color=ui.MUTED):
         self.ch_lbl.configure(text=text, text_color=color)
@@ -1184,6 +1250,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
     def _chapter_book_picked(self, name):
         path = self._chapter_names().get(name)
         if path and not self.busy():
+            self.ch_todo = []
             self._pick_chapter_book(path)
         elif self.ch_book:
             self.v_ch_book.set(os.path.basename(self.ch_book))
@@ -1195,11 +1262,13 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                                           initialdir=self.s["last_folder"] or None,
                                           filetypes=[("Audiobooks", "*.m4b *.m4a *.mp3")])
         if path:
-            self.add_paths([path])
+            self.ch_todo = []
+            if not core.is_ours(path):
+                self.add_paths([path])
             self._pick_chapter_book(core.collect_books([path])[0])
             self._refresh_chapter_books()
 
-    def _pick_chapter_book(self, path):
+    def _pick_chapter_book(self, path, find=False):
         self.ch_book, self.ch_length = path, 0.0
         self.v_ch_book.set(os.path.basename(path))
         self._show_chapter_rows([])
@@ -1233,6 +1302,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                     rows = []
                 self._say_chapters(text)
                 self._show_chapter_rows([finder.Found(at, title) for at, title in rows])
+                if find:
+                    self.find_chapters()
             self.q.put(show)
         threading.Thread(target=work, daemon=True).start()
 
@@ -1396,8 +1467,9 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                 else:
                     self._show_chapter_rows(found)
                     sure = sum(f.sure for f in found)
-                    self._say_chapters("Found %d chapters%s. Check the list, then press Use these chapters." % (
-                        sure, " and %d possible ones (not ticked)" % (len(found) - sure) if sure < len(found) else ""), ui.OK)
+                    self._say_chapters("Found %d chapters%s. Check the list, then press %s." % (
+                        sure, " and %d possible ones (not ticked)" % (len(found) - sure) if sure < len(found) else "",
+                        self.btn_use.cget("text")), ui.OK)
                 self._refresh_enabled()
             self.q.put(show)
         self.worker = threading.Thread(target=work, daemon=True)
@@ -1417,23 +1489,88 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             self._say_chapters("Tick at least one chapter.", ui.ERROR)
             return
         self._keep_chapters(sorted(rows))
-        self._say_chapters("Saved %d chapters. Now press Start on the Run page. A book that is already cleaned only "
-                           "gets the chapters added, which is quick." % len(rows), ui.OK)
+        if self.ch_book in self.ch_todo:
+            self._next_chapter_book()
+        else:
+            self._add_to_finished(self.ch_book, sorted(rows))
+
+    def _add_to_finished(self, path, rows):
+        """If the book is already cleaned, put the chapters on that file now. Nothing is cleaned again."""
+        o, tools = self.options(), self.tools
+        finished = path if core.is_ours(path) else core.output_path(path, o)
+        saved = "Saved %d chapters. They are added when you clean the book: press Start on the Run page." % len(rows)
+        if not os.path.isfile(finished):
+            self._say_chapters(saved, ui.OK)
+            return
+        self.runner = runner = core.Runner()
+        self._refresh_enabled()
+        self.ch_bar.set(0)
+        self.ch_bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        self._say_chapters("Adding the chapters to the finished book…")
+        last = [0.0]
+
+        def progress(fraction, text):
+            now = time.monotonic()
+            if now - last[0] > 0.1:
+                last[0] = now
+                self.q.put(lambda: (self.ch_bar.set(fraction), self._say_chapters(
+                    "%s  •  %d%%" % (text, fraction * 100))))
+
+        def work():
+            result, error, state = None, "", "chapters"
+            keep_awake(True)
+            try:
+                if path != finished:       # the copy may be of another recording
+                    state = core.already_done(path, o, tools, runner, rows)
+                if state == "chapters":
+                    result = core.add_chapters(finished, rows, tools, runner,
+                                               lambda t: self.q.put(lambda: self.log(t)), progress)
+            except core.Cancelled:
+                error = "Cancelled."
+            except Exception as e:  # noqa: BLE001
+                error = str(e)
+            finally:
+                keep_awake(False)
+
+            def show():
+                self.runner = None
+                self.ch_bar.grid_remove()
+                name = os.path.basename(finished)
+                if result and result.status == "FAIL":
+                    self._say_chapters("Not added, and the finished book is unchanged: " + " ".join(result.issues),
+                                       ui.ERROR)
+                elif error or (result and result.status == "CANCELLED"):
+                    self._say_chapters(error or "Cancelled. The finished book is unchanged.", ui.WARN)
+                elif not state:
+                    self._say_chapters(saved + " (%s doesn't fit this book, so it was left alone.)" % name, ui.WARN)
+                else:
+                    self._say_chapters("Done. %s has these chapters now. You don't need to clean it again." % name,
+                                       ui.OK)
+                    for b in self.books:
+                        if finished in (b.path, core.output_path(b.path, o)):
+                            b.status = "PASS"
+                            self._show_book(b)
+                if result and result.status != "CANCELLED":
+                    self._remember(result)
+                self._refresh_enabled()
+            self.q.put(show)
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
 
     def _own_chapters(self):
         self._keep_chapters(None)
         self._pick_chapter_book(self.ch_book)
 
     def _keep_chapters(self, rows):
-        key = os.path.normcase(self.ch_book)
-        self.chosen.pop(key, None)
+        for key in self._chapter_keys(self.ch_book):
+            self.chosen.pop(key, None)
         if rows:
-            self.chosen[key] = rows
+            self.chosen[os.path.normcase(self.ch_book)] = rows
         try:
             store.save_chapters(self.chosen)
         except OSError as e:
             self.log("Could not save the chapters: %s" % e, "warn")
-        if not any(b.path == self.ch_book for b in self.books):
+        if not core.is_ours(self.ch_book) and not any(b.path == self.ch_book for b in self.books):
             self.add_paths([self.ch_book])
         for b in self.books:
             if b.path == self.ch_book:

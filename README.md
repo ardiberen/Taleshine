@@ -27,10 +27,12 @@ Every finished book is checked from start to end. **PASS** means the runtime, ch
 
 ## Add chapters
 
-1. Open the **Chapters** page and pick a book.
+If a book has no chapters, the app asks when you press **Start**: it finds them, you check the list, and the cleaning carries on. To do it yourself, or for a book that is already cleaned:
+
+1. Open the **Chapters** page and pick the book (the original or the `CLEANED_` file).
 2. Press **Find chapters**. The app looks for long pauses and listens for "Chapter Five" or just "Five". The first time, it offers to download speech recognition (up to about 250 MB). It runs on your PC and works for books in English.
 3. Check the list. Press ▶ to hear a spot, fix any titles, and untick what is wrong. Names are often misspelled.
-4. Press **Use these chapters**, then **Start** on the **Run** page. A book that is already cleaned only gets the chapters added, which is quick.
+4. Press **Use these chapters**. A book that is already cleaned gets them right away, without cleaning it again. Otherwise they are added when you press **Start**.
 
 If you have a chapter list with times from the same recording, use **Paste a list…** instead.
 
