@@ -1,4 +1,4 @@
-"""Downloads FFmpeg and looks for new versions. No GUI imports.
+"""Downloads FFmpeg and the speech model, and looks for new versions. No GUI imports.
 
 A new FFmpeg is only switched to after its checksum matches and it has processed a sample book
 correctly, so a bad update can never replace a working one.
@@ -23,6 +23,8 @@ FFMPEG_REPO = "GyanD/codexffmpeg"      # the official Windows builds linked from
 API = "https://api.github.com/repos/%s/releases/latest"
 CHECK_EVERY = 24 * 3600
 MAX_DOWNLOAD = 500_000_000
+FFMPEG_MB = 105                        # for the texts in the app
+MODEL_MB = 148
 
 
 @dataclass
@@ -31,6 +33,13 @@ class Release:
     url: str = ""
     size: int = 0
     sha256: str = ""
+
+
+# Whisper "base.en" by OpenAI (MIT), converted by the whisper.cpp project. Pinned to one exact file.
+MODEL = Release("base.en", "https://huggingface.co/ggerganov/whisper.cpp/resolve/"
+                "5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin", 147964211,
+                "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002")
+MODEL_FILE = "ggml-base.en.bin"
 
 
 def parse_version(text):
@@ -50,27 +59,27 @@ def is_newer(new, current):
 def _allowed(url):
     p = urllib.parse.urlsplit(url)
     host = (p.hostname or "").lower()
-    return p.scheme == "https" and (host in ("github.com", "api.github.com")
-                                    or host.endswith(".githubusercontent.com"))
+    return p.scheme == "https" and (host in ("github.com", "api.github.com", "huggingface.co")
+                                    or host.endswith((".githubusercontent.com", ".hf.co", ".huggingface.co")))
 
 
-class _GitHubOnly(urllib.request.HTTPRedirectHandler):
+class _KnownSitesOnly(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _allowed(newurl):
-            raise core.CleanerError("The download was sent somewhere other than GitHub, so it was stopped.")
+            raise core.CleanerError("The download was sent to an unknown site, so it was stopped.")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _open(url, timeout=20):
     if not _allowed(url):
-        raise core.CleanerError("Not a GitHub address: %s" % url)
+        raise core.CleanerError("Not a known download address: %s" % url)
     context = ssl.create_default_context()
     try:        # some PCs are missing root certificates, so also trust the list shipped with the app
         import certifi
         context.load_verify_locations(cafile=certifi.where())
     except (ImportError, OSError):
         pass
-    opener = urllib.request.build_opener(_GitHubOnly, urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(_KnownSitesOnly, urllib.request.HTTPSHandler(context=context))
     return opener.open(urllib.request.Request(url, headers={"User-Agent": "Taleshine"}),
                        timeout=timeout)
 
@@ -95,7 +104,7 @@ def latest_ffmpeg():
     data = _latest(FFMPEG_REPO)
     for a in data.get("assets", []):
         digest = str(a.get("digest") or "")
-        if (re.fullmatch(r"ffmpeg-[\d.]+-essentials_build\.zip", str(a.get("name")))
+        if (re.fullmatch(r"ffmpeg-[\d.]+-full_build-shared\.zip", str(a.get("name")))
                 and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
             return Release(data["tag_name"].lstrip("v"), a["browser_download_url"], int(a["size"]),
                            digest[7:])
@@ -126,7 +135,7 @@ def installed_version(version_line):
     return m.group(1) if m else ""
 
 
-def download(release, dest, runner, on_progress):
+def download(release, dest, runner, on_progress, what="FFmpeg"):
     digest, got = hashlib.sha256(), 0
     try:
         with _open(release.url, timeout=60) as r, open(dest, "wb") as f:
@@ -137,7 +146,7 @@ def download(release, dest, runner, on_progress):
                     raise core.CleanerError("The download is far larger than expected, so it was stopped.")
                 digest.update(block)
                 f.write(block)
-                on_progress(got / max(release.size, got), "Downloading FFmpeg")
+                on_progress(got / max(release.size, got), "Downloading " + what)
     except OSError as e:
         raise core.CleanerError("The download failed: %s" % e)
     if digest.hexdigest() != release.sha256:
@@ -150,11 +159,29 @@ def _unpack(archive, folder):
         with zipfile.ZipFile(archive) as z:
             for item in z.infolist():
                 name = os.path.basename(item.filename)
-                if name.lower() in wanted and not item.is_dir():
+                if (name.lower() in wanted or name.lower().endswith(".dll")) and not item.is_dir():
                     with z.open(item) as src, open(os.path.join(folder, name), "wb") as out:
                         shutil.copyfileobj(src, out)
     except (OSError, zipfile.BadZipFile) as e:
         raise core.CleanerError("Could not unpack FFmpeg: %s" % e)
+
+
+def model_path():
+    """The downloaded speech model, or ''."""
+    path = os.path.join(base_dir(), MODEL_FILE)
+    return path if os.path.isfile(path) and os.path.getsize(path) == MODEL.size else ""
+
+
+def install_model(runner, on_progress=lambda fraction, text: None):
+    os.makedirs(base_dir(), exist_ok=True)
+    core.check_disk_space([(base_dir(), MODEL.size * 1.2)])
+    part = os.path.join(base_dir(), MODEL_FILE + ".part")
+    try:
+        download(MODEL, part, runner, on_progress, "speech recognition")
+        _move(part, os.path.join(base_dir(), MODEL_FILE), runner)
+    finally:
+        core._remove(part)
+    return model_path()
 
 
 def self_test(tools, runner):

@@ -9,11 +9,12 @@ import tempfile
 import threading
 import time
 import wave
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
+import chapters as finder
 import core
 import settings as store
 import ui_common as ui
@@ -26,11 +27,12 @@ except ImportError:
     TkinterDnD = None
 
 NAV = [("run", "▶", "Run"), ("audio", "♪", "Audio"), ("preview", "◉", "Preview"),
-       ("results", "☰", "Results"), ("settings", "⚙", "Settings")]
+       ("chapters", "❡", "Chapters"), ("results", "☰", "Results"), ("settings", "⚙", "Settings")]
 PAGE_TEXT = {
     "run": ("Run", "Add your books and press Start. The originals are never changed."),
     "audio": ("Audio", "What happens to the sound. Each switch works on its own."),
     "preview": ("Preview", "Hear 30 seconds before and after, without processing the whole book."),
+    "chapters": ("Chapters", "Add chapters to a book that has none, or change the ones it has."),
     "results": ("Results", "Finished books, newest first."),
     "settings": ("Settings", "Where files go, speed and tools."),
 }
@@ -41,6 +43,8 @@ BESIDE = "Beside the original"
 FOLDER = "In one folder"
 PREVIEW_SECONDS = 30
 RESULTS_SHOWN = 40
+CHAPTER_ROWS = 250
+CLIP_SECONDS = 8
 STATUS_COLORS = {"PASS": ui.OK, "SKIPPED": ui.MUTED, "FAIL": ui.ERROR, "CANCELLED": ui.WARN}
 
 
@@ -129,6 +133,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.preview_book = ""
         self.preview_length = 0.0
         self.gain_cache = {}
+        self.chosen = store.load_chapters()      # book path -> chapter list made on the Chapters page
+        self.ch_book, self.ch_rows, self.ch_length = "", [], 0.0
 
         self._init_vars()
         self._build()
@@ -163,6 +169,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.v_preset = ctk.StringVar(self, "")
         self.v_spot = ctk.DoubleVar(self, 0.25)
         self.v_preview = ctk.StringVar(self, "")
+        self.v_ch_book = ctk.StringVar(self, "")
         self.readouts = []         # functions that refresh the number beside each slider
         for var in self.v.values():
             var.trace_add("write", lambda *_: self._options_changed())
@@ -235,7 +242,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         ui.button(self.banner, "✕", self.banner.grid_remove, kind="ghost", width=36).grid(
             row=0, column=2, padx=(0, 8))
         for key, build in (("run", self._build_run), ("audio", self._build_audio),
-                           ("preview", self._build_preview), ("results", self._build_results),
+                           ("preview", self._build_preview), ("chapters", self._build_chapters),
+                           ("results", self._build_results),
                            ("settings", self._build_settings)):
             title, sub = PAGE_TEXT[key]
             page = ctk.CTkFrame(self, fg_color=ui.CONTENT_BG, corner_radius=0)
@@ -294,6 +302,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             self._refresh_results()
         if key == "preview":
             self._refresh_preview_books()
+        if key == "chapters":
+            self._refresh_chapter_books()
 
     def show_banner(self, text, button, command, error=False):
         self.banner.configure(fg_color=ui.BANNER_ERROR if error else ui.BANNER_WARN)
@@ -562,6 +572,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         if book.loudness is not None:
             parts.append("%.1f LUFS, %s" % (book.loudness, verdict(
                 book.loudness, round(self.v["target_lufs"].get(), 1))))
+        if self._chosen(book.path):
+            parts.append("%d chapters chosen" % len(self._chosen(book.path)))
         book.detail.configure(text="   •   ".join(parts + [os.path.dirname(book.path)]))
 
     def clear_books(self):
@@ -634,6 +646,12 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                                   fg_color=ui.DANGER if busy else ui.SECONDARY)
         self.btn_preview.configure(state="normal" if not busy and self.tools and self.preview_length
                                    else "disabled")
+        ready = not busy and self.tools and self.ch_length
+        for b in (self.btn_find, self.btn_paste, self.btn_add_row):
+            b.configure(state="normal" if ready else "disabled")
+        self.btn_use.configure(state="normal" if ready and self.ch_rows else "disabled")
+        self.btn_own.configure(state="normal" if ready and self._chosen(self.ch_book) else "disabled")
+        self.btn_ch_stop.configure(state="normal" if busy else "disabled")
         mode = self.v["volume_mode"].get()
         for frame, name in ((self.fixed_row, "Fixed"), (self.auto_row, "Auto")):
             if mode == name:
@@ -672,11 +690,12 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         except OSError:
             self.log_file = None
         self.worker = threading.Thread(target=self._run_books,
-                                       args=(todo, o, self.tools, self.runner, self.v_skip.get()),
+                                       args=(todo, o, self.tools, self.runner, self.v_skip.get(),
+                                             {b.path: self._chosen(b.path) for b in todo}),
                                        daemon=True)
         self.worker.start()
 
-    def _run_books(self, todo, options, tools, runner, skip):
+    def _run_books(self, todo, options, tools, runner, skip, chosen):
         """Worker thread. Only touches the window through self.q."""
         keep_awake(True)
         cancelled = False
@@ -686,10 +705,14 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                     cancelled = True
                     break
                 self.q.put(lambda b=book, n=i: self._book_started(b, n, len(todo)))
-                if skip and not options.repair_only and core.already_done(book.path, options, tools,
-                                                                          runner):
-                    self.q.put(lambda b=book, n=i: self._book_skipped(b, n, len(todo)))
-                    continue
+                o, rows = options, chosen[book.path]
+                if skip and not options.repair_only:
+                    done = core.already_done(book.path, options, tools, runner, rows)
+                    if done == "chapters":     # already cleaned: only its chapters are out of date
+                        o = replace(options, repair_only=True)
+                    elif done:
+                        self.q.put(lambda b=book, n=i: self._book_skipped(b, n, len(todo)))
+                        continue
                 last, began = [0.0], time.monotonic()
 
                 def progress(fraction, text, b=book, n=i, last=last, began=began):
@@ -699,8 +722,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                         left = core.time_left(now - began, fraction, b.length,
                                               [x.length for x in todo[n + 1:]])
                         self.q.put(lambda: self._book_progress(b, n, len(todo), fraction, text, left))
-                result = core.process_book(book.path, options, tools, runner,
-                                           lambda t: self.q.put(lambda: self.log(t)), progress)
+                result = core.process_book(book.path, o, tools, runner,
+                                           lambda t: self.q.put(lambda: self.log(t)), progress, rows)
                 self.q.put(lambda b=book, r=result: self._book_done(b, r))
                 if result.status == "CANCELLED":
                     cancelled = True
@@ -1095,6 +1118,330 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             import winsound
             winsound.PlaySound(None, 0)
 
+    # ------------------------------------------------------------ Chapters page
+    def _build_chapters(self, page):
+        sc = self._scroll(page)
+        i = self._card(sc, 0, "Book")
+        i.grid_columnconfigure(0, weight=1)
+        i.grid_columnconfigure(1, weight=0)
+        self.ch_menu = ctk.CTkOptionMenu(i, variable=self.v_ch_book, values=[""], height=36,
+                                         dynamic_resizing=False, command=self._chapter_book_picked)
+        self.ch_menu.grid(row=0, column=0, sticky="ew")
+        ui.button(i, "Browse…", self._chapter_browse, kind="secondary", width=100).grid(
+            row=0, column=1, padx=(10, 0))
+        row = ctk.CTkFrame(i, fg_color="transparent")
+        row.grid(row=1, column=0, columnspan=2, sticky="w", pady=(14, 0))
+        self.btn_find = ui.button(row, "Find chapters", self.find_chapters, width=140, height=40)
+        self.btn_find.pack(side="left")
+        self.btn_paste = ui.button(row, "Paste a list…", self._paste_chapters, kind="secondary", width=120,
+                                   height=40)
+        self.btn_paste.pack(side="left", padx=8)
+        self.btn_ch_stop = ui.button(row, "Cancel", self.cancel, kind="ghost", width=80, height=40)
+        self.btn_ch_stop.pack(side="left")
+        self.ch_bar = ctk.CTkProgressBar(i, height=8, progress_color=ui.ACCENT)
+        self.ch_bar.set(0)
+        self.ch_lbl = ui.label(i, "Pick a book first.", 13, color=ui.MUTED, wrap=640)
+        self.ch_lbl.grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        i = self._card(sc, 1, "Chapters", "Only ticked rows are used. Press ▶ to hear a spot, and click a time or "
+                       "title to change it.")
+        i.grid_columnconfigure(0, weight=1)
+        row = ctk.CTkFrame(i, fg_color="transparent")
+        row.grid(row=0, column=0, sticky="w")
+        self.btn_use = ui.button(row, "Use these chapters", self.use_chapters, width=170, height=38)
+        self.btn_use.pack(side="left")
+        self.btn_add_row = ui.button(row, "Add a row", self._add_chapter_row, kind="secondary", width=100, height=38)
+        self.btn_add_row.pack(side="left", padx=8)
+        self.btn_own = ui.button(row, "Go back to the book's own", self._own_chapters, kind="ghost", width=190,
+                                 height=38)
+        self.btn_own.pack(side="left")
+        self.ch_box = ctk.CTkFrame(i, fg_color="transparent")
+        self.ch_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        self.ch_box.grid_columnconfigure(2, weight=1)
+
+    def _chosen(self, path):
+        return self.chosen.get(os.path.normcase(path)) if path else None
+
+    def _say_chapters(self, text, color=ui.MUTED):
+        self.ch_lbl.configure(text=text, text_color=color)
+
+    def _chapter_names(self):
+        paths = [b.path for b in self.books]
+        if self.ch_book and self.ch_book not in paths:
+            paths.append(self.ch_book)
+        names = {}
+        for p in paths:
+            name = os.path.basename(p)
+            names[p if name in names else name] = p
+        return names
+
+    def _refresh_chapter_books(self):
+        names = self._chapter_names()
+        self.ch_menu.configure(values=list(names) or [""])
+        if names and not self.ch_book:
+            self._pick_chapter_book(next(iter(names.values())))
+
+    def _chapter_book_picked(self, name):
+        path = self._chapter_names().get(name)
+        if path and not self.busy():
+            self._pick_chapter_book(path)
+        elif self.ch_book:
+            self.v_ch_book.set(os.path.basename(self.ch_book))
+
+    def _chapter_browse(self):
+        if self.busy():
+            return
+        path = filedialog.askopenfilename(parent=self, title="Pick a book",
+                                          initialdir=self.s["last_folder"] or None,
+                                          filetypes=[("Audiobooks", "*.m4b *.m4a *.mp3")])
+        if path:
+            self.add_paths([path])
+            self._pick_chapter_book(core.collect_books([path])[0])
+            self._refresh_chapter_books()
+
+    def _pick_chapter_book(self, path):
+        self.ch_book, self.ch_length = path, 0.0
+        self.v_ch_book.set(os.path.basename(path))
+        self._show_chapter_rows([])
+        self._say_chapters("Reading…" if self.tools else "The tools are missing. See Settings.")
+        if not self.tools:
+            return
+        tools = self.tools
+
+        def work():
+            info, error = None, ""
+            try:
+                info = core.open_book(path, tools, core.Runner())
+            except core.CleanerError as e:
+                error = str(e)
+
+            def show():
+                if path != self.ch_book:
+                    return
+                if error:
+                    self._say_chapters(error, ui.ERROR)
+                    return
+                self.ch_length = info.duration
+                mine = self._chosen(path)
+                rows = mine or [(c.start, c.title) for c in info.chapters]
+                if mine:
+                    text = "%d chapters chosen for this book." % len(mine)
+                elif len(rows) > 1:
+                    text = "The book already has these %d chapters." % len(rows)
+                else:
+                    text = "This book has no chapters yet. Find them, or paste a list with times."
+                    rows = []
+                self._say_chapters(text)
+                self._show_chapter_rows([finder.Found(at, title) for at, title in rows])
+            self.q.put(show)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_chapter_rows(self, found):
+        for w in self.ch_box.winfo_children():
+            w.destroy()
+        self.ch_rows = []
+        for f in found[:CHAPTER_ROWS]:
+            self._chapter_row(f)
+        self._refresh_enabled()
+
+    def _chapter_row(self, f):
+        n = len(self.ch_rows)
+        on, at, title = (ctk.BooleanVar(self, f.sure), ctk.StringVar(self, finder.show_time(f.start)),
+                         ctk.StringVar(self, f.title))
+        ctk.CTkCheckBox(self.ch_box, text="", variable=on, width=28, checkbox_width=20, checkbox_height=20).grid(
+            row=n, column=0, pady=3)
+        ctk.CTkEntry(self.ch_box, textvariable=at, width=84, height=32).grid(row=n, column=1, padx=(0, 8))
+        ctk.CTkEntry(self.ch_box, textvariable=title, height=32).grid(row=n, column=2, sticky="ew")
+        # The exact time is kept unless the text is changed.
+        row = dict(on=on, at=at, title=title, exact=f.start, shown=at.get())
+        ui.button(self.ch_box, "▶", lambda: self._play_chapter(row), kind="ghost", width=36, height=30).grid(
+            row=n, column=3, padx=(6, 0))
+        self.ch_rows.append(row)
+
+    @staticmethod
+    def _row_time(row):
+        text = row["at"].get()
+        return row["exact"] if text == row["shown"] else finder.parse_time(text)
+
+    def _add_chapter_row(self):
+        times = [t for t in map(self._row_time, self.ch_rows) if t is not None]
+        self._chapter_row(finder.Found(max(times, default=0.0), "New chapter"))
+        self._say_chapters("Added at the bottom. Set its time; the list is put in order when you use it.")
+        self._refresh_enabled()
+
+    def _play_chapter(self, row):
+        at, tools, book = self._row_time(row), self.tools, self.ch_book
+        if at is None or not tools:
+            self._say_chapters("That time isn't valid. Write it like 1:02:03.", ui.ERROR)
+            return
+        self.stop_sound()
+        self.sound_file = 1 - getattr(self, "sound_file", 0)
+        clip = os.path.join(self.preview_dir, "chapter%d.wav" % self.sound_file)
+        self.clip_wanted = clip_id = object()
+
+        def work():
+            error = ""
+            try:
+                finder.make_clip(core.open_book(book, tools, core.Runner()), at, CLIP_SECONDS, clip, tools,
+                                 core.Runner())
+            except core.CleanerError as e:
+                error = str(e)
+
+            def show():
+                if self.clip_wanted is not clip_id or self.closing:
+                    return
+                if error:
+                    self._say_chapters(error, ui.ERROR)
+                    return
+                import winsound
+                try:
+                    winsound.PlaySound(clip, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+                except RuntimeError as e:
+                    self._say_chapters("Could not play it: %s" % e, ui.ERROR)
+            self.q.put(show)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _paste_chapters(self):
+        win = ctk.CTkToplevel(self)
+        win.title("Paste a chapter list")
+        win.geometry("560x480")
+        win.transient(self)
+        win.grid_columnconfigure(0, weight=1)
+        win.grid_rowconfigure(1, weight=1)
+        ui.label(win, "One chapter per line with its start time, such as:\n0:00 Opening\n12:30 Chapter 1\n"
+                      "The times must come from the same recording as your book.", 13).grid(
+            row=0, column=0, sticky="w", padx=18, pady=(16, 8))
+        box = ctk.CTkTextbox(win, font=ui.mono(13))
+        box.grid(row=1, column=0, sticky="nsew", padx=18)
+
+        def use():
+            if self.take_list(box.get("1.0", "end")):
+                win.destroy()
+            else:
+                messagebox.showwarning(ui.APP_NAME, "No times were found. Each line needs one, like 12:30.",
+                                       parent=win)
+        ui.button(win, "Use this list", use, width=140).grid(row=2, column=0, sticky="e", padx=18, pady=14)
+        win.after(150, lambda: (win.grab_set(), box.focus_set()))
+
+    def take_list(self, text):
+        found = finder.parse_list(text)
+        late = [f for f in found if f.start >= self.ch_length]
+        for f in late:
+            f.sure = False
+        if found:
+            self._show_chapter_rows(found)
+            self._say_chapters("%d chapters read. Play a few to check that the times fit." % len(found)
+                               + (" %d are past the end of this book, so the list may be for another recording."
+                                  % len(late) if late else ""), ui.WARN if late else ui.OK)
+        return bool(found)
+
+    def find_chapters(self):
+        """Look for chapters in the background. Offers the speech download the first time."""
+        if self.busy() or not self.tools or not self.ch_length:
+            return
+        download = False
+        if not updater.model_path():
+            answer = messagebox.askyesnocancel(
+                ui.APP_NAME, "The app can listen for spoken chapter names and numbers, in English books. That needs "
+                "a one-time download of up to %d MB. Nothing you play is sent anywhere.\n\nDownload it?\n\n"
+                "No = only look for long pauses, which finds many wrong spots."
+                % (updater.MODEL_MB + updater.FFMPEG_MB), parent=self)
+            if answer is None:
+                return
+            download = answer
+        self.runner = runner = core.Runner()
+        self._refresh_enabled()
+        self.ch_bar.set(0)
+        self.ch_bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        path, tools, last, temp = self.ch_book, self.tools, [0.0], self.v_temp.get().strip()
+        workers = max(2, min(6, (os.cpu_count() or 4) // 3))
+
+        def progress(fraction, text):
+            now = time.monotonic()
+            if now - last[0] > 0.1:
+                last[0] = now
+                self.q.put(lambda: (self.ch_bar.set(fraction), self._say_chapters(
+                    "%s  •  %d%%" % (text, fraction * 100))))
+
+        def work():
+            found, error, now_tools, new_tools = [], "", tools, False
+            keep_awake(True)
+            try:
+                model = updater.model_path()
+                if download:
+                    model = updater.install_model(runner, progress)
+                if model and not finder.has_speech(tools, runner):
+                    folder = updater.install_ffmpeg(updater.latest_ffmpeg(), runner, progress)
+                    now_tools, new_tools = core.find_tools(folder), True
+                info = core.open_book(path, now_tools, runner)
+                found = finder.find(info, now_tools, runner, model, progress, workers, temp)
+            except core.Cancelled:
+                error = "Cancelled."
+            except Exception as e:  # noqa: BLE001
+                error = "Cancelled." if runner.cancelled else str(e)
+            finally:
+                keep_awake(False)
+
+            def show():
+                self.runner = None
+                self.ch_bar.grid_remove()
+                if new_tools:
+                    self.s["tools_dir"] = ""
+                    self.tools = now_tools
+                    self.refresh_tools()
+                if error:
+                    self._say_chapters(error, ui.WARN if error == "Cancelled." else ui.ERROR)
+                elif not found:
+                    self._say_chapters("No likely chapters were found. You can paste a list instead.", ui.WARN)
+                else:
+                    self._show_chapter_rows(found)
+                    sure = sum(f.sure for f in found)
+                    self._say_chapters("Found %d chapters%s. Check the list, then press Use these chapters." % (
+                        sure, " and %d possible ones (not ticked)" % (len(found) - sure) if sure < len(found) else ""), ui.OK)
+                self._refresh_enabled()
+            self.q.put(show)
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def use_chapters(self):
+        rows = []
+        for row in self.ch_rows:
+            if row["on"].get():
+                at = self._row_time(row)
+                if at is None or at >= self.ch_length:
+                    self._say_chapters("'%s' isn't a time inside this book. Write it like 1:02:03."
+                                       % row["at"].get(), ui.ERROR)
+                    return
+                rows.append((at, row["title"].get().strip() or "Chapter"))
+        if not rows:
+            self._say_chapters("Tick at least one chapter.", ui.ERROR)
+            return
+        self._keep_chapters(sorted(rows))
+        self._say_chapters("Saved %d chapters. Now press Start on the Run page. A book that is already cleaned only "
+                           "gets the chapters added, which is quick." % len(rows), ui.OK)
+
+    def _own_chapters(self):
+        self._keep_chapters(None)
+        self._pick_chapter_book(self.ch_book)
+
+    def _keep_chapters(self, rows):
+        key = os.path.normcase(self.ch_book)
+        self.chosen.pop(key, None)
+        if rows:
+            self.chosen[key] = rows
+        try:
+            store.save_chapters(self.chosen)
+        except OSError as e:
+            self.log("Could not save the chapters: %s" % e, "warn")
+        if not any(b.path == self.ch_book for b in self.books):
+            self.add_paths([self.ch_book])
+        for b in self.books:
+            if b.path == self.ch_book:
+                b.status = "Waiting"
+                self._show_book(b)
+                self._show_detail(b)
+        self._refresh_enabled()
+
     # ------------------------------------------------------------ Results page
     def _build_results(self, page):
         self.results_box = self._scroll(page)
@@ -1274,12 +1621,14 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                              lambda: self._set_tools_dir(""), error=True)
         elif self.banner_btn.cget("text") != "Try again":
             self.show_banner("One more step: this app needs FFmpeg, a free audio tool. "
-                             "The download is about 120 MB and only happens once.", "Download",
+                             "The download is about %d MB and only happens once." % updater.FFMPEG_MB, "Download",
                              self.get_ffmpeg)
         self._refresh_enabled()
         self._scan_books()
         if tools and self.preview_book and not self.preview_length:
             self._pick_preview_book(self.preview_book)
+        if tools and self.ch_book and not self.ch_length:
+            self._pick_chapter_book(self.ch_book)
 
     # ------------------------------------------------------------ window
     def _poll(self):

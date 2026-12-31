@@ -83,6 +83,16 @@ class UpdaterTests(unittest.TestCase):
             with self.assertRaisesRegex(core.CleanerError, "loudness"):
                 updater.self_test(core.find_tools(), core.Runner())
 
+    def test_model_download(self):
+        good = updater.Release("m", "https://huggingface.co/x", 5, hashlib.sha256(b"model").hexdigest())
+        with mock.patch.object(updater, "MODEL", good):
+            with mock.patch.object(updater, "_open", lambda url, timeout=0: io.BytesIO(b"wrong")):
+                with self.assertRaisesRegex(core.CleanerError, "checksum"):
+                    updater.install_model(core.Runner())
+            self.assertEqual((updater.model_path(), os.listdir(updater.base_dir())), ("", []))
+            with mock.patch.object(updater, "_open", lambda url, timeout=0: io.BytesIO(b"model")):
+                self.assertTrue(os.path.isfile(updater.install_model(core.Runner())))
+
     def test_versions(self):
         self.assertTrue(updater.is_newer("9.1.1", "9.1"))
         self.assertTrue(updater.is_newer("v10.0", "9.9"))
@@ -98,7 +108,7 @@ class UpdaterTests(unittest.TestCase):
     def test_release_needs_a_checksum(self):
         def answer(digest):
             data = {"tag_name": "9.2", "assets": [{
-                "name": "ffmpeg-9.2-essentials_build.zip", "digest": digest, "size": 5,
+                "name": "ffmpeg-9.2-full_build-shared.zip", "digest": digest, "size": 5,
                 "browser_download_url": "https://github.com/x"}]}
             return mock.patch.object(updater, "_open",
                                      lambda url, timeout=0: io.BytesIO(json.dumps(data).encode()))

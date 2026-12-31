@@ -10,6 +10,7 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.dirname(os.path.abspath(__file__))]
+import chapters as finder  # noqa: E402
 import core  # noqa: E402
 import settings as store  # noqa: E402
 import test_core  # noqa: E402
@@ -49,6 +50,11 @@ class SettingsFileTests(unittest.TestCase):
             f.write("{broken")
         self.assertEqual(store.load()["options"], store.DEFAULTS["options"])
         self.assertTrue(os.path.exists(self.file + ".bad"))
+
+
+def app_messagebox():
+    import app
+    return app.messagebox
 
 
 class WindowTests(unittest.TestCase):
@@ -150,6 +156,66 @@ class WindowTests(unittest.TestCase):
             self.assertAlmostEqual(a.sound_from, 12, delta=0.5)
             length = core.probe(play.call_args[0][0], a.tools, core.Runner()).duration
             self.assertAlmostEqual(length, 18, delta=0.5)
+
+    def pick_chapters_book(self):
+        a = self.app
+        a.add_paths([self.book])
+        a.show_page("chapters")
+        self.wait(lambda: a.ch_length)
+        return a
+
+    def test_chapters_page(self):
+        a = self.pick_chapters_book()
+        self.assertEqual(len(a.ch_rows), test_core.CHAPTERS)     # the book's own
+        self.assertFalse(a.take_list("nothing useful"))
+        self.assertTrue(a.take_list("0:00 Start é\n1:10 Middle\n9:00:00 Too late"))
+        self.assertEqual([r["on"].get() for r in a.ch_rows], [True, True, False])
+        a._add_chapter_row()
+        a.ch_rows[-1]["at"].set("oops")
+        a.use_chapters()
+        self.assertIn("oops", a.ch_lbl.cget("text"))
+        a.ch_rows[-1]["at"].set("2:00")
+        a.ch_rows[-1]["title"].set("End")
+        a.use_chapters()
+        want = [(0.0, "Start é"), (70.0, "Middle"), (120.0, "End")]
+        self.assertEqual(list(store.load_chapters().values()), [want])
+        self.assertIn("3 chapters chosen", a.books[0].detail.cget("text"))
+        out = os.path.join(self.books, "CLEANED_One.m4b")
+
+        def run():
+            a.start()
+            self.wait(lambda: not a.busy())
+            self.assertEqual(a.books[0].status, "PASS", a.log_box.get("1.0", "end"))
+            return [c.title for c in core.probe(out, a.tools, core.Runner()).chapters]
+        self.assertEqual(run(), ["Start é", "Middle", "End"])
+        # New titles on a finished book: only the chapters are replaced.
+        sound = test_core.audio_md5(out)
+        a.ch_rows[1]["title"].set("Centre")
+        a.use_chapters()
+        self.assertEqual(run(), ["Start é", "Centre", "End"])
+        self.assertEqual(test_core.audio_md5(out), sound)
+        a._own_chapters()
+        self.wait(lambda: len(a.ch_rows) == test_core.CHAPTERS)
+        self.assertEqual(store.load_chapters(), {})
+
+    def test_find_chapters_and_play(self):
+        a = self.pick_chapters_book()
+        found = [finder.Found(0, "Chapter 1"), finder.Found(60.25, "Chapter 2"), finder.Found(90, "Maybe", False)]
+        with mock.patch.object(updater, "model_path", return_value="model"), \
+                mock.patch.object(finder, "has_speech", return_value=True), \
+                mock.patch.object(finder, "find", return_value=found):
+            a.find_chapters()
+            self.wait(lambda: not a.busy())
+        self.assertEqual([r["on"].get() for r in a.ch_rows], [True, True, False])
+        self.assertEqual(a._row_time(a.ch_rows[1]), 60.25)
+        self.assertIn("1 possible", a.ch_lbl.cget("text"))
+        with mock.patch("winsound.PlaySound") as play:
+            a._play_chapter(a.ch_rows[1])
+            self.wait(lambda: play.call_args and play.call_args[0][0])
+            self.assertAlmostEqual(core.probe(play.call_args[0][0], a.tools, core.Runner()).duration, 8, delta=0.1)
+        with mock.patch.object(app_messagebox(), "askyesnocancel", return_value=None):
+            a.find_chapters()                # no speech model yet, and the download was turned down
+        self.assertFalse(a.busy())
 
     def test_presets_and_options(self):
         a = self.app

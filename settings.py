@@ -112,6 +112,22 @@ def options_from(data):
     return core.Options(**{k: v for k, v in data["options"].items() if k in names})
 
 
+def load_chapters():
+    """Chosen chapter lists: book path -> [[start second, title], ...]."""
+    data = _read("chapters.json", dict) or {}
+    good = {}
+    for path, rows in data.items():
+        try:
+            good[path] = [(float(at), str(title)) for at, title in rows]
+        except (TypeError, ValueError):
+            continue
+    return good
+
+
+def save_chapters(lists):
+    _write("chapters.json", lists)
+
+
 def new_log():
     """Path for this run's log. Keeps the newest 30."""
     folder = os.path.join(app_dir(), "logs")

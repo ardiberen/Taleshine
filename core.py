@@ -239,6 +239,7 @@ class BookInfo:
     parts: list = field(default_factory=list)   # (path, seconds) of each sound file, in order
     joined: bool = False           # made from MP3s (or several files) instead of one MP4 file
     cover_file: str = ""           # joined books: picture in the folder
+    own_chapters: bool = False     # chapters chosen in the app, not read from the book
 
     @property
     def has_cover(self):
@@ -380,6 +381,23 @@ def open_book(path, tools, runner):
         if good:
             book.cover_file = os.path.join(where, good[0])
     return book
+
+
+def set_chapters(book, starts):
+    """Use a chosen chapter list, [(start second, title)], instead of the book's own."""
+    limit = book.duration - 0.5
+    rows = sorted((max(0.0, float(at)), str(title)) for at, title in starts if float(at) < limit)
+    rows = [r for i, r in enumerate(rows) if not i or r[0] - rows[i - 1][0] >= 0.1]
+    if not rows:
+        raise CleanerError("None of the chosen chapters fall inside this book.")
+    if rows[0][0] < 5:
+        rows[0] = (0.0, rows[0][1])
+    else:
+        rows.insert(0, (0.0, "Opening"))
+    rows = [(round(at, 3), title) for at, title in rows]
+    ends = [at for at, _ in rows[1:]] + [round(book.duration, 3)]
+    book.chapters = [Chapter(title, at, end) for (at, title), end in zip(rows, ends)]
+    book.own_chapters = True
 
 
 def _error_lines(stderr):
@@ -638,6 +656,28 @@ def _meta_text(text):
     return re.sub(r"([=;#\\\n])", r"\\\1", text)
 
 
+def _write_meta(path, tags, chapters):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(";FFMETADATA1\n")
+        for key, value in tags.items():
+            f.write("%s=%s\n" % (key, _meta_text(value)))
+        for c in chapters:
+            f.write("[CHAPTER]\nTIMEBASE=1/1000\nSTART=%d\nEND=%d\ntitle=%s\n"
+                    % (round(c.start * 1000), round(c.end * 1000), _meta_text(c.title)))
+
+
+def rewrite_chapters(source, chapters, dest, work_dir, tools, runner, on_seconds=None):
+    """Copy a finished .m4b with other chapters. Sound, tags and cover are not touched."""
+    meta = os.path.join(work_dir, "chapters.txt")
+    _write_meta(meta, {}, chapters)
+    _run_ffmpeg([tools.ffmpeg, *FFMPEG_QUIET, "-loglevel", "level+error", "-y", "-i", source, "-i", meta,
+                 "-map", "0:a:0", "-map_metadata", "0", "-map_chapters", "1", "-c:a", "copy", dest],
+                runner, "Adding chapters", on_seconds)
+    block = read_tag_block(source)       # every tag, and the cover
+    if block:
+        write_tag_block(dest, block)
+
+
 def encode_joined(info, filters, bitrate, dest, workers, work_dir, tools, runner, on_fraction):
     """Clean every file of a joined book and put them together. Returns (what to expect, errors).
 
@@ -678,7 +718,9 @@ def encode_joined(info, filters, bitrate, dest, workers, work_dir, tools, runner
 
     errors = _run_parts(encode_part, count, workers, runner)
     expected = replace(info, duration=sum(real))
-    if count > 1:
+    if info.own_chapters:
+        set_chapters(expected, [(c.start, c.title) for c in info.chapters])
+    elif count > 1:
         starts = [sum(made[:i]) for i in range(count + 1)]
         expected.chapters = [Chapter(c.title, a, b)
                              for c, a, b in zip(info.chapters, starts, starts[1:])]
@@ -686,23 +728,23 @@ def encode_joined(info, filters, bitrate, dest, workers, work_dir, tools, runner
     with open(os.path.join(work_dir, "concat.txt"), "w", encoding="utf-8") as f:
         for i in range(count):
             f.write("file 'part_%04d.m4a'\n" % i)
-    with open(os.path.join(work_dir, "meta.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(";FFMETADATA1\n")
-        for key, value in info.tags.items():
-            f.write("%s=%s\n" % (key, _meta_text(value)))
-        for c in expected.chapters:
-            f.write("[CHAPTER]\nTIMEBASE=1/1000\nSTART=%d\nEND=%d\ntitle=%s\n"
-                    % (round(c.start * 1000), round(c.end * 1000), _meta_text(c.title)))
+    _write_meta(os.path.join(work_dir, "meta.txt"), info.tags, expected.chapters)
     args = [tools.ffmpeg, *FFMPEG_QUIET, "-loglevel", "level+error", "-y", "-f", "concat", "-safe", "0",
             "-i", "concat.txt", "-i", "meta.txt"]
     maps = ["-map", "0:a:0", *metadata_args(1), "-c:a", "copy"]
     if info.has_cover:
         cover = info.cover_file or info.parts[0][0]
-        index = 0 if info.cover_file else info.cover_index
         codec = info.cover_codec or ("png" if cover.lower().endswith(".png") else "mjpeg")
         copy = codec in ("png", "mjpeg")
+        if not info.cover_file:
+            # Straight from an MP3, a cover brings a clock so fine that late chapter times overflow.
+            picture = os.path.join(work_dir, "cover.png" if codec == "png" else "cover.jpg")
+            _run_ffmpeg([tools.ffmpeg, *FFMPEG_QUIET, "-loglevel", "level+error", "-y", "-i", cover,
+                         "-map", "0:%d" % info.cover_index, "-c:v", "copy" if copy else "mjpeg",
+                         "-f", "image2", "-update", "1", picture], runner, "Reading the cover")
+            cover, copy = picture, True
         args += ["-i", cover]
-        maps += ["-map", "2:%d" % index, "-c:v", "copy" if copy else "mjpeg",
+        maps += ["-map", "2:0", "-c:v", "copy" if copy else "mjpeg",
                  "-disposition:v", "attached_pic"]
     _run_ffmpeg([*args, *maps, dest], runner, "Joining the files", cwd=work_dir)
     return expected, errors
@@ -881,20 +923,30 @@ def output_clashes(books, o):
     return clashes
 
 
-def already_done(original, o, tools, runner):
-    """True if a cleaned file exists and fits the original (same runtime and chapter count)."""
+def already_done(original, o, tools, runner, chapters=None):
+    """True if a cleaned file exists and fits the original (same runtime and chapters).
+
+    "chapters" if only the chosen chapters are missing from it.
+    """
     final = output_path(original, o)
     if not os.path.isfile(final):
         return False
     try:
         a, b = open_book(original, tools, runner), probe(final, tools, runner)
+        if chapters:
+            set_chapters(a, chapters)
     except CleanerError:
         return False
     limit = RUNTIME_TOLERANCE_MULTI
     if a.joined:           # lengths from MP3 headers are only estimates
         limit += PAD_PER_PART * len(a.parts) + a.duration * 0.01
-    return (abs(a.duration - b.duration) <= limit
-            and len(a.chapters) == len(b.chapters))
+    if abs(a.duration - b.duration) > limit:
+        return False
+    if chapters:
+        same = [c.title for c in a.chapters] == [c.title for c in b.chapters] and all(
+            abs(x.start - y.start) <= CHAPTER_TOLERANCE for x, y in zip(a.chapters, b.chapters))
+        return True if same else "chapters"
+    return len(a.chapters) == len(b.chapters)
 
 
 def time_left(elapsed, fraction, length=0.0, waiting=()):
@@ -976,8 +1028,10 @@ def check_input(path):
         raise CleanerError("File not found: %s" % path)
 
 
-def process_book(original, options, tools, runner=None, log=None, progress=None):
+def process_book(original, options, tools, runner=None, log=None, progress=None, chapters=None):
     """Process one book. Always returns a Result; never raises for a bad book.
+
+    chapters: [(start second, title)] to use instead of the book's own.
 
     log(text) and progress(fraction 0-1, text) may be called from worker threads.
     """
@@ -989,7 +1043,7 @@ def process_book(original, options, tools, runner=None, log=None, progress=None)
     began = time.monotonic()
     leftovers = []
     try:
-        _process(original, options, tools, runner, log, progress, result, leftovers)
+        _process(original, options, tools, runner, log, progress, result, leftovers, chapters)
     except Cancelled:
         result.status = "CANCELLED"
     except Exception as e:
@@ -1062,7 +1116,7 @@ def make_preview(original, o, start, seconds, dest_dir, tools, runner, gain_cach
     return numbers
 
 
-def _process(original, o, tools, runner, log, progress, result, leftovers):
+def _process(original, o, tools, runner, log, progress, result, leftovers, chapters=None):
     check_input(original)
     final = output_path(original, o)
     out_dir = os.path.dirname(final)
@@ -1072,11 +1126,15 @@ def _process(original, o, tools, runner, log, progress, result, leftovers):
         raise CleanerError("Unknown volume mode: %s" % o.volume_mode)
     if o.repair_only and not os.path.isfile(final):
         raise CleanerError("Repair needs an existing cleaned file, not found: %s" % final)
-    if o.repair_only and not original.lower().endswith(MP4_TYPES):
+    if o.repair_only and not chapters and not original.lower().endswith(MP4_TYPES):
         raise CleanerError("Repair only works when the original is an .m4b or .m4a file.")
 
     progress(0.0, "Reading book")
     info = open_book(original, tools, runner)
+    if chapters:
+        if o.repair_only and info.joined:      # MP3 headers are often wrong, so count
+            info.duration = sum(decode_check(p, tools, runner)[0] for p, _ in info.parts) or info.duration
+        set_chapters(info, chapters)
 
     def fingerprint():
         return [(s.st_size, s.st_mtime_ns) for s in (os.stat(p) for p, _ in info.parts)]
@@ -1104,7 +1162,7 @@ def _process(original, o, tools, runner, log, progress, result, leftovers):
                 log("Too short or too few chapters to split; using one core.")
         result.chunks = len(chunks)
         need_out = bitrate / 8 * info.duration
-        need_temp = need_out if len(chunks) > 1 or info.joined else 0
+        need_temp = need_out if len(chunks) > 1 or info.joined or info.own_chapters else 0
 
     temp_root = o.temp_dir or tempfile.gettempdir()
     margin = 50e6
@@ -1118,7 +1176,11 @@ def _process(original, o, tools, runner, log, progress, result, leftovers):
     # Where checking starts on the progress bar, from timed runs, so the time left stays steady.
     workers = min(o.jobs, len(info.parts)) if info.joined and o.multicore else 1
     checked_from = 0.1 if o.repair_only else 0.64 if len(chunks) > 1 or workers > 1 else 0.88
-    if o.repair_only:
+    if o.repair_only and info.own_chapters:
+        log("Adding %d chapters to %s (no re-encode)" % (len(info.chapters), os.path.basename(final)))
+        rewrite_chapters(final, info.chapters, staged, work_dir, tools, runner,
+                         lambda s: progress(min(s / info.duration, 1) * 0.1, "Adding chapters"))
+    elif o.repair_only:
         log("Copying audio from %s (no re-encode)" % os.path.basename(final))
         _run_ffmpeg([tools.ffmpeg, *FFMPEG_QUIET, "-loglevel", "level+error", "-y", "-i", final,
                      "-i", original, "-map", "0:a:0", *metadata_args(1),
@@ -1170,6 +1232,11 @@ def _process(original, o, tools, runner, log, progress, result, leftovers):
     progress(checked_from, "Copying chapters, cover and tags")
     log("Copying chapters, cover and tags")
     if not info.joined:
+        if info.own_chapters and not o.repair_only:
+            plain = os.path.join(work_dir, "plain.m4b")
+            shutil.move(staged, plain)
+            rewrite_chapters(plain, info.chapters, staged, work_dir, tools, runner)
+            _remove(plain)
         copy_metadata(info, staged)
 
     log("Verifying")
