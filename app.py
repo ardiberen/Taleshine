@@ -104,7 +104,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             selected_hover_color=("#a9c8f9", "#2f5aa8"), text_color=ui.TEXT)
         ui.set_app_id()
         super().__init__()
-        self.title(ui.APP_NAME)
+        self.title(ui.APP_NAME + " Audiobook Cleaner")
         ui.apply_window_icon(self)
         ui.fit_window(self, 1100, 780, 860, 560)
         self.configure(fg_color=ui.CONTENT_BG)
@@ -259,7 +259,10 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         image = ui.icon_image(44)
         if image:
             ctk.CTkLabel(brand, text="", image=image, width=44, height=44).pack(side="left")
-        ui.label(brand, "Audiobook\nCleaner", 16, "bold").pack(side="left", padx=12)
+        name = ctk.CTkFrame(brand, fg_color="transparent")
+        name.pack(side="left", padx=12)
+        ui.label(name, ui.APP_NAME, 18, "bold").pack(anchor="w")
+        ui.label(name, "Audiobook Cleaner", 12, color=ui.MUTED).pack(anchor="w")
         for i, (key, icon, text) in enumerate(NAV):
             b = ctk.CTkButton(sb, text="  %s    %s" % (icon, text), anchor="w", height=46,
                               corner_radius=10, fg_color="transparent", hover_color=ui.NAV_HOVER,
