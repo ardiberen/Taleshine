@@ -1,0 +1,17 @@
+*.m4b
+*.m4a
+*.mp3
+*.wav
+tools/
+build/
+dist/
+venv/
+__pycache__/
+*.spec
+
+# build files
+version_info.txt
+selftest.txt
+build_info.py
+*.zip
+*.sha256

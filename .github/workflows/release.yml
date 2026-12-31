@@ -1,0 +1,72 @@
+# Builds the Windows app from this source, tests it, and attaches the zip to a release.
+#   Actions tab -> "Release build" -> Run workflow : test build, download it from the run page
+#   Publish a GitHub release (tag like v0.1.0)     : builds and attaches the files to it
+name: Release build
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      # actions are pinned to exact commits so a moved tag can't change the build
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: "3.14"
+          check-latest: true
+      - name: Check the version
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $v = (python -c "import version; print(version.APP_VERSION)").Trim()
+          if ($env:TAG -and $env:TAG -ne "v$v") { throw "Tag $env:TAG does not match version.py (v$v)" }
+          "ZIP=AudiobookCleaner-v$v-windows.zip" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+          Set-Content -Encoding ascii build_info.py ('GITHUB_REPO = "' + $env:GITHUB_REPOSITORY + '"')
+      - name: Install packages and FFmpeg
+        shell: pwsh
+        run: |
+          python -m venv venv
+          venv\Scripts\python -m pip install -r requirements.txt
+          venv\Scripts\python -c "import core, shutil, updater; shutil.copytree(updater.install_ffmpeg(updater.latest_ffmpeg(), core.Runner()), 'tools')"
+      - name: Run tests
+        shell: pwsh
+        run: venv\Scripts\python -m unittest discover -s tests -v
+      - name: Build and self-test
+        shell: cmd
+        run: build.bat
+      - name: Checksum
+        shell: pwsh
+        run: |
+          Move-Item "dist\$env:ZIP" .
+          "$((Get-FileHash $env:ZIP -Algorithm SHA256).Hash.ToLower())  $env:ZIP" | Out-File -Encoding ascii "$env:ZIP.sha256"
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4
+        with:
+          subject-path: ${{ env.ZIP }}
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$env:TAG" "$env:ZIP" "$env:ZIP.sha256" --clobber
+      - name: Keep the test build
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        with:
+          name: test-build
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.ZIP }}.sha256
