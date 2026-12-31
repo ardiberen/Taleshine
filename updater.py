@@ -10,6 +10,7 @@ import re
 import shutil
 import ssl
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -183,6 +184,21 @@ def self_test(tools, runner):
                                     % r.loudness_after)
 
 
+def _move(source, target, runner, seconds=30):
+    """Antivirus can lock a program for a moment after it is unpacked or run, so retry."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as e:
+            if time.monotonic() > end:
+                raise core.CleanerError("Windows is blocking the new FFmpeg files, possibly for a virus "
+                                        "scan. Wait a minute and try again. (%s)" % e)
+        runner.check()
+        time.sleep(0.25)
+
+
 def install_ffmpeg(release, runner, on_progress=lambda fraction, text: None):
     """Download, check, test, then switch. Returns the new folder. The old copy stays until the end."""
     base = base_dir()
@@ -199,13 +215,13 @@ def install_ffmpeg(release, runner, on_progress=lambda fraction, text: None):
         on_progress(0.95, "Testing FFmpeg")
         self_test(core.find_tools(files), runner)
         name = "ffmpeg-%s-%s" % (release.version, uuid.uuid4().hex[:6])
-        os.rename(files, os.path.join(base, name))
+        _move(files, os.path.join(base, name), runner)
         pointer = os.path.join(base, "current.txt")
         with open(pointer + ".tmp", "w", encoding="utf-8") as f:
             f.write(name)
-        os.replace(pointer + ".tmp", pointer)
+        _move(pointer + ".tmp", pointer, runner)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        core._remove(work)
     for old in os.listdir(base):         # an older copy still in use stays until the next update
         if old.startswith("ffmpeg-") and old != name:
             shutil.rmtree(os.path.join(base, old), ignore_errors=True)

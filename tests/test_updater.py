@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from unittest import mock
@@ -54,6 +55,22 @@ class UpdaterTests(unittest.TestCase):
             updater.install_ffmpeg(self.release(bad_checksum=True), core.Runner())
         self.assertEqual(updater.installed_dir(), good)
         self.assertEqual(sorted(os.listdir(updater.base_dir())), ["current.txt", os.path.basename(good)])
+
+    def test_waits_for_a_locked_file(self):
+        """Antivirus can hold ffmpeg.exe just after the test run (this broke the first GitHub build)."""
+        def lock_for_a_second(tools, runner):
+            held = open(tools.ffmpeg, "rb")
+            with self.assertRaises(PermissionError):
+                os.rename(os.path.dirname(tools.ffmpeg), os.path.join(self.dir, "moved"))
+            threading.Timer(1, held.close).start()
+        with mock.patch.object(updater, "self_test", lock_for_a_second):
+            good = updater.install_ffmpeg(self.release(), core.Runner())
+        self.assertEqual(updater.installed_dir(), good)
+
+    def test_gives_up_on_a_lasting_lock(self):
+        source = os.path.join(self.dir, "a")
+        with open(source, "w"), self.assertRaisesRegex(core.CleanerError, "blocking"):
+            updater._move(source, os.path.join(self.dir, "b"), core.Runner(), seconds=0.5)
 
     def test_cancel_download(self):
         runner, release = core.Runner(), self.release()
