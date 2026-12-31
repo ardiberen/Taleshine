@@ -153,7 +153,7 @@ class WindowTests(unittest.TestCase):
 
     def test_presets_and_options(self):
         a = self.app
-        self.assertEqual(a.v_preset.get(), "Car (recommended)")
+        self.assertEqual(a.v_preset.get(), "Recommended")
         a.apply_preset("Volume only")
         self.assertEqual(core.clean_filters(a.options()), "")
         self.assertEqual(a.v_preset.get(), "Volume only")

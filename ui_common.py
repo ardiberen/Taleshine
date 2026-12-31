@@ -7,7 +7,7 @@ import sys
 
 import customtkinter as ctk
 
-APP_NAME = "Audiobook Cleaner"
+APP_NAME = "Taleshine"
 
 # (light, dark) pairs
 SIDEBAR_BG = ("#e8ecf2", "#14161b")
@@ -323,7 +323,7 @@ def set_app_id() -> None:
         try:
             import ctypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AudiobookCleaner.App")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Taleshine.App")
         except Exception:  # noqa: BLE001
             pass
 

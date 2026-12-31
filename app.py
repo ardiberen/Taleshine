@@ -1,4 +1,4 @@
-"""Audiobook Cleaner window. All audio work is in core.py and runs on a worker thread."""
+"""Taleshine window. All audio work is in core.py and runs on a worker thread."""
 from __future__ import annotations
 
 import os
@@ -371,7 +371,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.update_lbl.configure(text=error or "FFmpeg %s and app %s are up to date." % (have, APP_VERSION),
                                   text_color=ui.ERROR if error else ui.OK)
         if updater.is_newer(app, APP_VERSION):
-            text = "Audiobook Cleaner %s is out (you have %s)." % (app, APP_VERSION)
+            text = "Taleshine %s is out (you have %s)." % (app, APP_VERSION)
             self.show_banner(text, "Get it", lambda: os.startfile(
                 "https://github.com/%s/releases/latest" % GITHUB_REPO))
         elif updater.is_newer(ffmpeg, have):
@@ -665,7 +665,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self._refresh_enabled()
         try:
             self.log_file = open(store.new_log(), "w", encoding="utf-8")
-            self.log_file.write("Audiobook Cleaner %s\n%s\n%s\n" % (APP_VERSION, self.ffmpeg_version, o))
+            self.log_file.write("Taleshine %s\n%s\n%s\n" % (APP_VERSION, self.ffmpeg_version, o))
         except OSError:
             self.log_file = None
         self.worker = threading.Thread(target=self._run_books,
@@ -852,7 +852,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.auto_row = self._slider(i, "target_lufs", -24, -12, 0.5, lambda x: "%.1f LUFS" % x)
         self.auto_row.grid(row=0, column=1, sticky="w")
         ui.hint(i, "Auto measures the cleaned sound across the whole book, then sets the level. "
-                   "-16.5 suits a car. Closer to 0 is louder.").grid(
+                   "-16.5 is a good level for most listening. Closer to 0 is louder.").grid(
             row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self._switch(i, "leveler_on", "Even out loud and quiet").grid(row=2, column=0, sticky="w",
                                                                       padx=(0, 24), pady=(16, 0))
@@ -1310,7 +1310,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
 
 
 def selftest(report):
-    """AudiobookCleaner.exe --selftest report.txt: is everything packed? Used by the build."""
+    """Taleshine.exe --selftest report.txt: is everything packed? Used by the build."""
     problems = []
     try:
         import certifi

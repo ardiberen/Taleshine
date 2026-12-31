@@ -1,6 +1,8 @@
-# Audiobook Cleaner
+# Taleshine
 
-Makes audiobooks easier to hear, especially in a car. It reduces rumble, boominess and hiss, sets an even volume, and keeps the chapters, cover and tags. Free, for Windows.
+**Cleans up noisy, quiet or muddy audiobooks.**
+
+It reduces rumble, boominess and hiss, sets an even volume, and keeps the chapters, cover and tags. Free, for Windows.
 
 Works with `.m4b` and `.m4a` files, and turns a folder of `.mp3` files into one `.m4b` with a chapter per file.
 
@@ -8,9 +10,9 @@ Your original files are never changed. Each cleaned book is saved as a new file 
 
 ## Install
 
-1. Open the **Releases** page on the right and download `AudiobookCleaner-v…-windows.zip`.
+1. Open the **Releases** page on the right and download `Taleshine-v…-windows.zip`.
 2. Right-click the zip, choose **Extract All…**, and keep the folder somewhere easy to find.
-3. Double-click `AudiobookCleaner.exe`.
+3. Double-click `Taleshine.exe`.
 4. The first time, click **Download** to get FFmpeg, the free audio tool the app uses (about 120 MB).
 
 The app isn't code-signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**. Only do this for the file from this page.

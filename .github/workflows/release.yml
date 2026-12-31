@@ -32,7 +32,7 @@ jobs:
         run: |
           $v = (python -c "import version; print(version.APP_VERSION)").Trim()
           if ($env:TAG -and $env:TAG -ne "v$v") { throw "Tag $env:TAG does not match version.py (v$v)" }
-          "ZIP=AudiobookCleaner-v$v-windows.zip" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+          "ZIP=Taleshine-v$v-windows.zip" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
           Set-Content -Encoding ascii build_info.py ('GITHUB_REPO = "' + $env:GITHUB_REPOSITORY + '"')
       - name: Install packages and FFmpeg
         shell: pwsh

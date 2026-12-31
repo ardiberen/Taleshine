@@ -17,9 +17,9 @@ sys.path.insert(0, ROOT)
 
 from version import APP_VERSION  # noqa: E402
 
-PRODUCT = "Audiobook Cleaner"
-DESCRIPTION = "Audiobook Cleaner - cleans up audiobook sound (open source)"
-COMPANY = "Audiobook Cleaner contributors (open source)"
+PRODUCT = "Taleshine"
+DESCRIPTION = "Taleshine - cleans up audiobook sound (open source)"
+COMPANY = "Taleshine contributors (open source)"
 COPYRIGHT = "MIT License"
 
 
@@ -36,9 +36,9 @@ def build_text(version: str = APP_VERSION) -> str:
         ("CompanyName", COMPANY),
         ("FileDescription", DESCRIPTION),
         ("FileVersion", shown),
-        ("InternalName", "AudiobookCleaner"),
+        ("InternalName", "Taleshine"),
         ("LegalCopyright", COPYRIGHT),
-        ("OriginalFilename", "AudiobookCleaner.exe"),
+        ("OriginalFilename", "Taleshine.exe"),
         ("ProductName", PRODUCT),
         ("ProductVersion", shown),
     ]

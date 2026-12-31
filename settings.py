@@ -1,4 +1,4 @@
-"""Saved settings, presets and finished-book history (JSON files in %APPDATA%\\AudiobookCleaner)."""
+"""Saved settings, presets and finished-book history (JSON files in %APPDATA%\\Taleshine)."""
 import copy
 import json
 import os
@@ -20,7 +20,7 @@ def preset_from(options):
 
 
 BUILTIN_PRESETS = {
-    "Car (recommended)": preset_from(core.Options()),
+    "Recommended": preset_from(core.Options()),
     "Buzzy recording": preset_from(core.Options(buzz_on=True, denoise_nr=6)),
     "Clean only": preset_from(core.Options(volume_mode="off")),
     "Volume only": preset_from(core.Options(highpass_on=False, lowmid_on=False, denoise_on=False)),
@@ -43,7 +43,7 @@ DEFAULTS = {
 
 def app_dir():
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    folder = os.path.join(base, "AudiobookCleaner")
+    folder = os.path.join(base, "Taleshine")
     os.makedirs(folder, exist_ok=True)
     return folder
 
@@ -95,7 +95,7 @@ def load():
     data["options"]["repair_only"] = False   # never left on from last time
     if data["options"]["volume_mode"] not in ("off", "fixed", "auto"):
         data["options"]["volume_mode"] = "auto"
-    base = BUILTIN_PRESETS["Car (recommended)"]
+    base = BUILTIN_PRESETS["Recommended"]
     if data["options"]["leveler"] not in core.LEVELER:
         data["options"]["leveler"] = "medium"
     data["presets"] = {str(k): _merge(base, v) for k, v in data["presets"].items()

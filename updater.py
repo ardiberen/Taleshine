@@ -71,7 +71,7 @@ def _open(url, timeout=20):
     except (ImportError, OSError):
         pass
     opener = urllib.request.build_opener(_GitHubOnly, urllib.request.HTTPSHandler(context=context))
-    return opener.open(urllib.request.Request(url, headers={"User-Agent": "AudiobookCleaner"}),
+    return opener.open(urllib.request.Request(url, headers={"User-Agent": "Taleshine"}),
                        timeout=timeout)
 
 
@@ -106,7 +106,7 @@ def latest_ffmpeg():
 
 def base_dir():
     root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(root, "AudiobookCleaner", "tools")
+    return os.path.join(root, "Taleshine", "tools")
 
 
 def installed_dir():
