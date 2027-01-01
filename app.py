@@ -212,11 +212,15 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             return
         for refresh in self.readouts:
             refresh()
+        current = store.preset_from(self.options())
+        # The 60 or 50 Hz choice depends on the country, so a built-in preset fits either.
+        names = [n for n, p in self._all_presets().items() if store.same_sound(
+            dict(p, hum_hz=current["hum_hz"]) if n in store.BUILTIN_PRESETS else p, current)]
+        if self.v_preset.get() not in names:
+            self.v_preset.set(names[0] if names else "Custom")
+        self._mark_preset()
         self._refresh_summary()
         self._refresh_enabled()
-        current = store.preset_from(self.options())
-        match = [n for n, p in self._all_presets().items() if p == current]
-        self.v_preset.set(match[0] if match else "Custom")
 
     def persist(self):
         self.s["options"] = asdict(self.options())
@@ -241,7 +245,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                       "auto": "volume to %.1f LUFS" % o.target_lufs}[o.volume_mode])
         parts.append("same bitrate" if not o.bitrate_kbps else "%dk" % o.bitrate_kbps)
         parts.append("multi-core" if o.multicore else "single-core")
-        return "  •  ".join(parts)
+        return self.v_preset.get() + ":  " + "  •  ".join(parts)
 
     # ------------------------------------------------------------ layout
     def _build(self):
@@ -429,6 +433,11 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         self.queue_title = ui.label(bar, "Books", 16, "bold")
         self.queue_title.pack(side="left")
+        ui.info(bar, "Each book shows its length and loudness. LUFS is a measure of loudness: closer to 0 is louder.\n\n"
+                     "PASS: the cleaned copy was checked from start to end and is good.\n"
+                     "SKIPPED: it already had a good cleaned copy.\n"
+                     "FAIL: something was wrong, so nothing was kept. Activity below says why.").pack(
+            side="left", padx=8)
         self.btn_clear = ui.button(bar, "Clear", self.clear_books, kind="ghost", width=60, height=32)
         self.btn_clear.pack(side="right", padx=(6, 0))
         self.btn_folder = ui.button(bar, "Add folder…", self.add_folder, kind="secondary", height=32)
@@ -455,9 +464,12 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         ui.button(ctl, "Change", lambda: self.show_page("audio"), kind="secondary", width=80,
                   height=36).grid(row=0, column=3)
 
-        ctk.CTkCheckBox(ctl, text="Skip books that already have a cleaned copy", variable=self.v_skip,
-                        font=ui.font(13), checkbox_width=20, checkbox_height=20).grid(
-            row=1, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        skip = ctk.CTkFrame(ctl, fg_color="transparent")
+        skip.grid(row=1, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        ctk.CTkCheckBox(skip, text="Skip books that already have a cleaned copy", variable=self.v_skip,
+                        font=ui.font(13), checkbox_width=20, checkbox_height=20).pack(side="left")
+        ui.info(skip, "Untick this to clean a book again, for example after changing the Audio settings. The new copy "
+                      "replaces the old one once it has passed its check.").pack(side="left", padx=8)
 
         prog = ctk.CTkFrame(body, fg_color="transparent")
         prog.grid(row=2, column=0, sticky="ew", pady=(0, 10))
@@ -928,28 +940,31 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
     def _build_audio(self, page):
         sc = self._scroll(page)
 
-        i = self._card(sc, 0, "Preset")
+        i = self._card(sc, 0, "Presets", "Pick what sounds most like your book. Not sure? Use Recommended, then "
+                       "compare before and after on the Preview page.")
+        self.preset_box = ctk.CTkFrame(i, fg_color="transparent")
+        self.preset_box.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.preset_box.grid_columnconfigure((0, 1), weight=1, uniform="tiles")
+        self.preset_tiles = {}
         row = ctk.CTkFrame(i, fg_color="transparent")
-        row.grid(row=0, column=0, columnspan=2, sticky="ew")
-        self.preset_menu = ctk.CTkOptionMenu(row, variable=self.v_preset, values=[""], width=240,
-                                             height=34, command=self.apply_preset)
-        self.preset_menu.pack(side="left")
-        ui.button(row, "Save as…", self.save_preset, kind="secondary", width=90, height=34).pack(
-            side="left", padx=8)
-        ui.button(row, "Delete", self.delete_preset, kind="ghost", width=70, height=34).pack(side="left")
-        self.preset_menu.configure(values=list(self._all_presets()))
+        row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ui.button(row, "Save as…", self.save_preset, kind="secondary", width=90, height=34).pack(side="left")
+        ui.button(row, "Delete", self.delete_preset, kind="ghost", width=70, height=34).pack(side="left", padx=8)
+        self.preset_lbl = ui.label(row, "", 13, color=ui.MUTED)
+        self.preset_lbl.pack(side="left", padx=(6, 0))
+        self._show_presets()
 
         i = self._card(sc, 1, "Clean")
         for r, (key, text, slider, tip) in enumerate((
                 ("highpass_on", "Remove rumble",
                  ("highpass_hz", 50, 150, 5, lambda x: "below %d Hz" % x),
-                 "Cuts low sounds like traffic and air conditioning. Higher makes voices thinner."),
+                 "Cuts deep sounds such as traffic, air conditioning and bumps. Too high makes the voice thin."),
                 ("lowmid_on", "Reduce boominess",
                  ("lowmid_db", -8, 0, 0.5, lambda x: "%.1f dB" % x),
-                 "Turns down the muddy range around 170 Hz."),
+                 "Makes a muddy or chesty voice clearer. Further left cuts more."),
                 ("denoise_on", "Reduce hiss",
                  ("denoise_nr", 3, 30, 1, lambda x: "%d dB" % x),
-                 "Lowers steady background noise. Too much sounds watery."))):
+                 "Softens steady background noise, like a fan. Lower is gentler on the voice; above 12 adds very little."))):
             self._switch(i, key, text).grid(row=r * 2, column=0, sticky="w", pady=(6, 0), padx=(0, 24))
             self._slider(i, *slider).grid(row=r * 2, column=1, sticky="w", pady=(6, 0))
             ui.hint(i, tip).grid(row=r * 2 + 1, column=1, sticky="w", padx=6, pady=(0, 6))
@@ -975,14 +990,14 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.fixed_row.grid(row=0, column=1, sticky="w")
         self.auto_row = self._slider(i, "target_lufs", -24, -12, 0.5, lambda x: "%.1f LUFS" % x)
         self.auto_row.grid(row=0, column=1, sticky="w")
-        ui.hint(i, "Auto measures the cleaned sound across the whole book, then sets the level. "
-                   "-16.5 is a good level for most listening. Closer to 0 is louder.").grid(
+        ui.hint(i, "Off keeps the book's volume. Fixed adds the same amount to any book. Auto makes every book equally "
+                   "loud. LUFS is a measure of loudness: closer to 0 is louder, and -16.5 suits most listening.").grid(
             row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self._switch(i, "leveler_on", "Even out loud and quiet").grid(row=2, column=0, sticky="w",
                                                                       padx=(0, 24), pady=(16, 0))
         ctk.CTkSegmentedButton(i, values=list(LEVELER.values()), variable=self.v["leveler"], height=30,
                                font=ui.font(13)).grid(row=2, column=1, sticky="w", padx=6, pady=(16, 0))
-        ui.hint(i, "For narrators who whisper and then shout. It can also bring up background noise.").grid(
+        ui.hint(i, "Raises whispers and lowers shouts. Stronger does more, but can also bring up background noise.").grid(
             row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         i = self._card(sc, 3, "File size and speed")
@@ -991,8 +1006,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                           width=200, height=34).grid(row=0, column=1, sticky="w")
         self._switch(i, "allow_above_source", "Allow higher than the original").grid(
             row=1, column=1, sticky="w", pady=(10, 0))
-        ui.hint(i, "Going higher makes a bigger file, not better sound. Very low bitrate books use "
-                   "64k.").grid(row=2, column=1, sticky="w")
+        ui.hint(i, "Bitrate decides the file size. Matching the original is best: higher only makes a bigger "
+                   "file, not better sound. Very low bitrate books use 64k.").grid(row=2, column=1, sticky="w")
         self._switch(i, "multicore", "Multi-core (faster)").grid(row=3, column=1, sticky="w",
                                                                pady=(12, 0))
         ui.hint(i, "Splits the book at chapter starts and works on the parts at the same time.").grid(
@@ -1008,8 +1023,38 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
     def _all_presets(self):
         return {**store.BUILTIN_PRESETS, **self.s["presets"]}
 
+    def _show_presets(self):
+        """One clickable tile for each preset."""
+        for w in self.preset_box.winfo_children():
+            w.destroy()
+        self.preset_tiles = {}
+        for n, name in enumerate(self._all_presets()):
+            tile = ctk.CTkFrame(self.preset_box, fg_color=ui.CONTENT_BG, corner_radius=10, border_width=2,
+                                border_color=ui.CARD_BORDER, cursor="hand2")
+            tile.grid(row=n // 2, column=n % 2, sticky="nsew", padx=(0, 8) if n % 2 == 0 else 0, pady=(0, 8))
+            tile.grid_columnconfigure(0, weight=1)
+            title = ui.label(tile, name, 14, "bold")
+            title.grid(row=0, column=0, sticky="ew", padx=14, pady=(9, 0))
+            tip = ui.hint(tile, store.PRESET_TIPS.get(name, "Your own preset."), wrap=285)
+            tip.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 9))
+            for w in (tile, title, tip):
+                w.bind("<Button-1>", lambda _e, name=name: self.apply_preset(name))
+            self.preset_tiles[name] = tile
+        self._mark_preset()
+
+    def _mark_preset(self):
+        now = self.v_preset.get()
+        for name, tile in self.preset_tiles.items():
+            tile.configure(border_color=ui.ACCENT if name == now else ui.CARD_BORDER,
+                           fg_color=ui.NAV_SELECTED if name == now else ui.CONTENT_BG)
+        self.preset_lbl.configure(text="Custom: you changed something below. Save it to use it again."
+                                  if now == "Custom" else "")
+
     def apply_preset(self, name):
+        builtin = name in store.BUILTIN_PRESETS
         for key, value in self._all_presets().get(name, {}).items():
+            if key == "hum_hz" and builtin:
+                continue                 # depends on the country, not on the book
             if key == "volume_mode":
                 value = VOLUME[value]
             elif key == "bitrate_kbps":
@@ -1019,6 +1064,9 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             elif key == "hum_hz":
                 value = "50 Hz" if value == 50 else "60 Hz"
             self.v[key].set(value)
+        if name in self._all_presets():  # two presets can be the same, so show the one that was picked
+            self.v_preset.set(name)
+            self._options_changed()
 
     def save_preset(self):
         name = (ctk.CTkInputDialog(title="Save preset", text="Preset name:").get_input() or "").strip()
@@ -1042,10 +1090,10 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             self._presets_changed(None)
 
     def _presets_changed(self, name):
-        self.preset_menu.configure(values=list(self._all_presets()))
-        self._options_changed()
         if name:
             self.v_preset.set(name)
+        self._show_presets()
+        self._options_changed()
         self.persist()
 
     # ------------------------------------------------------------ Preview page
@@ -1079,10 +1127,13 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.btn_after.pack(side="left")
         ui.button(row, "■  Stop", self.stop_sound, kind="ghost", width=80, height=40).pack(
             side="left", padx=8)
-        ctk.CTkCheckBox(i, text="Match volume (judge the cleaning, not the loudness)",
+        row = ctk.CTkFrame(i, fg_color="transparent")
+        row.grid(row=1, column=0, columnspan=2, sticky="w", pady=(14, 0))
+        ctk.CTkCheckBox(row, text="Match volume (judge the cleaning, not the loudness)",
                         variable=self.v_match, font=ui.font(13), checkbox_width=20, checkbox_height=20,
-                        command=lambda: self.sound == "after" and self.play("after")).grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(14, 0))
+                        command=lambda: self.sound == "after" and self.play("after")).pack(side="left")
+        ui.info(row, "Louder nearly always seems better. This plays both equally loud, so you hear only what the cleaning "
+                     "did. Untick it to hear the real volume of the finished book.").pack(side="left", padx=8)
         self.preview_lbl = ui.label(i, "", 13, color=ui.MUTED, wrap=640)
         self.preview_lbl.grid(row=2, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
@@ -1238,6 +1289,10 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.btn_paste.pack(side="left", padx=8)
         self.btn_ch_stop = ui.button(row, "Cancel", self.cancel, kind="ghost", width=80, height=40)
         self.btn_ch_stop.pack(side="left")
+        ui.info(row, "Find chapters looks for long pauses and listens for words like \"Chapter Five\" or just \"Five\". "
+                     "It takes a few minutes, runs on this PC and works for books in English.\n\n"
+                     "Paste a list is for chapter times you already have, such as from a website. They must come from "
+                     "the same recording.").pack(side="left", padx=8)
         self.ch_bar = ctk.CTkProgressBar(i, height=8, progress_color=ui.ACCENT)
         self.ch_bar.set(0)
         self.ch_lbl = ui.label(i, "Pick a book first.", 13, color=ui.MUTED, wrap=640)
@@ -1655,7 +1710,12 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         fields.grid(row=0, column=1, sticky="new")
         fields.grid_columnconfigure(1, weight=1)
         for n, (key, text) in enumerate(DETAIL_ROWS):
-            ui.label(fields, text, 14).grid(row=n, column=0, sticky="w", padx=(0, 14), pady=4)
+            name = ctk.CTkFrame(fields, fg_color="transparent")
+            name.grid(row=n, column=0, sticky="w", padx=(0, 14), pady=4)
+            ui.label(name, text, 14).pack(side="left")
+            if key == "series":
+                ui.info(name, "Some players group books by series and sort them by number. Leave both empty for a book "
+                              "that stands alone.").pack(side="left", padx=8)
             entry = ctk.CTkEntry(fields, textvariable=self.v_dt[key], height=34)
             entry.grid(row=n, column=1, sticky="ew", pady=4)
             self.dt_entries.append(entry)
@@ -1928,7 +1988,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
 
     def _build_settings(self, page):
         sc = self._scroll(page)
-        i = self._card(sc, 0, "Where cleaned books go", "Saved as CLEANED_ plus the original name.")
+        i = self._card(sc, 0, "Where cleaned books go", "Saved as CLEANED_ plus the original name. One folder "
+                       "makes it easy to copy only the cleaned books to your phone.")
         ctk.CTkSegmentedButton(i, values=[BESIDE, FOLDER], variable=self.v_where, height=34,
                                font=ui.font(14), command=lambda _v: self._show_out_row()).grid(
             row=0, column=0, columnspan=2, sticky="w")
@@ -1940,10 +2001,12 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         cores = os.cpu_count() or 4
         ui.label(i, "Parts at once").grid(row=0, column=0, sticky="w", padx=(0, 24))
         self._slider(i, "jobs", 1, 16, 1, lambda x: "%d" % x).grid(row=0, column=1, sticky="w")
-        ui.hint(i, "Used by multi-core. This PC has %d threads. Lower it if the PC feels slow." % cores
+        ui.hint(i, "How many pieces of a book are cleaned at the same time. More is faster. This PC can run %d; "
+                   "lower it if the PC feels slow." % cores
                 ).grid(row=1, column=1, sticky="w", padx=6)
 
-        i = self._card(sc, 2, "Temporary files", "Leave empty to use the Windows temp folder.")
+        i = self._card(sc, 2, "Temporary files", "Needs room for about one book and is emptied afterwards. Leave empty to use the "
+                       "Windows temp folder.")
         self._folder_row(i, self.v_temp, "Temporary folder").grid(row=0, column=0, columnspan=2,
                                                                 sticky="ew")
 

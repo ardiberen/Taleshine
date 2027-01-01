@@ -26,8 +26,9 @@ The app isn't code-signed, so Windows may show "Windows protected your PC". Clic
 ## Use
 
 1. Drop books or folders on the **Run** page. Each one shows its loudness.
-2. Try the settings on 30 seconds of a book on the **Preview** page.
-3. Press **Start** on the **Run** page.
+2. On the **Audio** page, pick the preset that sounds most like your book, such as **Boomy voice** or **Whispers and shouts**. Not sure? Keep **Recommended**. You can also change single settings and save your own preset. Point at a **?** for an explanation.
+3. Try the settings on 30 seconds of a book on the **Preview** page.
+4. Press **Start** on the **Run** page.
 
 Every finished book is checked from start to end. **PASS** means the runtime, chapters, cover and main tags match the original and the sound plays without errors. If anything is wrong, the app says so and doesn't keep the file.
 

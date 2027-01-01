@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tkinter
 
 import customtkinter as ctk
 
@@ -78,6 +79,53 @@ def label(parent, text, size=14, weight="normal", color=None, wrap=0, **kw) -> c
 
 def hint(parent, text, wrap=560) -> ctk.CTkLabel:
     return label(parent, text, size=12, color=MUTED, wrap=wrap)
+
+
+class _Tip:
+    """A small text box that shows while the mouse is on a widget, or after clicking it."""
+
+    def __init__(self, widget, text):
+        self.widget, self.text, self.window = widget, text, None
+        for event in ("<Enter>", "<Button-1>"):
+            widget.bind(event, self.show, add="+")
+        for event in ("<Leave>", "<Destroy>", "<MouseWheel>"):
+            widget.bind(event, self.hide, add="+")
+
+    def show(self, _event=None):
+        if self.window:
+            return
+        w = self.widget
+        self.window = top = tkinter.Toplevel(w)
+        top.withdraw()
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        scale = window_scale(w.winfo_toplevel())
+        box = tkinter.Frame(top, bg=pick(CARD_BG), highlightthickness=1, highlightbackground=pick(MUTED))
+        box.pack()
+        tkinter.Label(box, text=self.text, bg=pick(CARD_BG), fg=pick(TEXT), justify="left",
+                      wraplength=round(330 * scale), font=("Segoe UI", -round(13 * scale)),
+                      padx=round(12 * scale), pady=round(9 * scale)).pack()
+        top.update_idletasks()
+        left, above, right, below = work_area(w.winfo_toplevel())
+        x = max(left, min(w.winfo_rootx(), right - top.winfo_reqwidth() - 8))
+        y = w.winfo_rooty() + w.winfo_height() + 6
+        if y + top.winfo_reqheight() > below:
+            y = w.winfo_rooty() - top.winfo_reqheight() - 6
+        top.geometry("+%d+%d" % (x, max(above, y)))
+        top.deiconify()
+
+    def hide(self, _event=None):
+        if self.window:
+            self.window.destroy()
+            self.window = None
+
+
+def info(parent, text) -> ctk.CTkLabel:
+    """A small "?" that explains something when pointed at."""
+    mark = ctk.CTkLabel(parent, text="?", width=20, height=20, corner_radius=10, font=font(12, "bold"),
+                        fg_color=SECONDARY, text_color=MUTED, cursor="question_arrow")
+    mark.tip = _Tip(mark, text)
+    return mark
 
 
 def card(parent, title: str | None = None, subtitle: str | None = None, wrap: int = 760):

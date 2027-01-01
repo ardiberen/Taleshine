@@ -57,6 +57,16 @@ def app_messagebox():
     return app.messagebox
 
 
+def app_ui():
+    import app
+    return app.ui
+
+
+def app_ctk():
+    import app
+    return app.ctk
+
+
 class WindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -289,6 +299,43 @@ class WindowTests(unittest.TestCase):
                 self.wait(lambda: not a.busy())
             self.assertEqual(ask.call_count, 3)
 
+    def test_every_preset_has_a_tile_and_an_explanation(self):
+        a = self.app
+        self.assertEqual(set(store.PRESET_TIPS), set(store.BUILTIN_PRESETS))
+        a.v["hum_hz"].set("50 Hz")
+        for name, want in store.BUILTIN_PRESETS.items():
+            a.apply_preset(name)
+            self.assertEqual(a.v_preset.get(), name)
+            self.assertTrue(store.same_sound(store.preset_from(a.options()), dict(want, hum_hz=50)), name)
+            self.assertIn(name, a.summary_lbl.cget("text"))
+            lit = [n for n, t in a.preset_tiles.items() if t.cget("border_color") == app_ui().ACCENT]
+            self.assertEqual(lit, [name])
+        self.assertEqual(a.v["hum_hz"].get(), "50 Hz")       # a country's setting, so presets leave it
+        # The slider of a switch that is off changes nothing.
+        a.apply_preset("Recommended")
+        a.v["buzz_strength"].set(3)
+        self.assertEqual(a.v_preset.get(), "Recommended")
+        a.v["denoise_nr"].set(9)
+        self.assertEqual(a.v_preset.get(), "Custom")
+        with mock.patch.object(app_ctk(), "CTkInputDialog") as box:
+            box.return_value.get_input.return_value = "Mine é"
+            a.save_preset()
+        self.assertEqual((a.v_preset.get(), list(a.preset_tiles)[-1]), ("Mine é", "Mine é"))
+        with mock.patch.object(app_messagebox(), "askyesno", return_value=True):
+            a.delete_preset()
+        self.assertNotIn("Mine é", a.preset_tiles)
+        self.assertEqual(a.v_preset.get(), "Custom")
+
+    def test_info_marks_show_and_hide(self):
+        mark = app_ui().info(self.app, "Some words")
+        mark.tip.show()
+        self.assertTrue(mark.tip.window.winfo_exists())
+        mark.tip.hide()
+        self.assertIsNone(mark.tip.window)
+        mark.tip.show()
+        mark.destroy()
+        self.assertIsNone(mark.tip.window)
+
     def test_details_page(self):
         a = self.app
         self.add(self.book)
@@ -373,6 +420,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual((a.options().buzz_on, a.options().buzz_strength), (True, 6))
         a.v["buzz_strength"].set(8)
         self.assertEqual(a.options().buzz_strength, 8)
+        a.update()
         self.assertEqual(a.v_preset.get(), "Custom")
         a.v["target_lufs"].set(-19)
         self.assertEqual(a.v_preset.get(), "Custom")

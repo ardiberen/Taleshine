@@ -20,12 +20,36 @@ def preset_from(options):
     return {k: getattr(options, k) for k in PRESET_KEYS}
 
 
-BUILTIN_PRESETS = {
-    "Recommended": preset_from(core.Options()),
-    "Buzzy recording": preset_from(core.Options(buzz_on=True, denoise_nr=6)),
-    "Clean only": preset_from(core.Options(volume_mode="off")),
-    "Volume only": preset_from(core.Options(highpass_on=False, lowmid_on=False, denoise_on=False)),
+# name: (when to pick it, what differs from the default options)
+_BUILTIN = {
+    "Recommended": ("Start here. Takes out rumble, boominess and hiss, and sets a good volume.", {}),
+    "Light touch": ("Already sounds good. Small fixes that stay close to the original.",
+                    dict(highpass_hz=75, lowmid_db=-1.5, denoise_nr=6)),
+    "Boomy voice": ("A deep voice that sounds muddy or booms on speakers.", dict(highpass_hz=110, lowmid_db=-5.0)),
+    "Humming recording": ("A low, steady hum that is there even when nobody talks.", dict(hum_on=True)),
+    "Buzzy recording": ("A thin, springy buzz that comes and goes with the voice.", dict(buzz_on=True, denoise_nr=6)),
+    "Whispers and shouts": ("You keep changing the volume because some parts are too quiet or too loud.",
+                            dict(leveler_on=True, leveler="medium")),
+    "Noisy places": ("For traffic, chores or the gym. Louder, and quiet parts stay easy to hear.",
+                     dict(leveler_on=True, leveler="strong", target_lufs=-14.5)),
+    "Night listening": ("Softer and even, so nothing suddenly gets loud.",
+                        dict(leveler_on=True, leveler="medium", target_lufs=-22.0)),
+    "Clean only": ("Takes out noise and does not turn the volume up or down.", dict(volume_mode="off")),
+    "Volume only": ("Sounds clean but is too quiet or too loud. Only changes the volume.",
+                    dict(highpass_on=False, lowmid_on=False, denoise_on=False)),
 }
+BUILTIN_PRESETS = {name: preset_from(core.Options(**changes)) for name, (_, changes) in _BUILTIN.items()}
+PRESET_TIPS = {name: tip for name, (tip, _) in _BUILTIN.items()}
+
+
+def same_sound(a, b):
+    """Do two presets do the same? The setting of a switch that is off does not count."""
+    def active(p):
+        needs = {"highpass_hz": p["highpass_on"], "lowmid_db": p["lowmid_on"], "denoise_nr": p["denoise_on"],
+                 "buzz_strength": p["buzz_on"], "hum_hz": p["hum_on"] or p["buzz_on"], "leveler": p["leveler_on"],
+                 "volume_db": p["volume_mode"] == "fixed", "target_lufs": p["volume_mode"] == "auto"}
+        return {k: v for k, v in p.items() if needs.get(k, True)}
+    return active(a) == active(b)
 
 DEFAULTS = {
     "appearance": "System",       # System, Light, Dark
