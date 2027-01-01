@@ -33,6 +33,7 @@ LEVELER = {"light": (2, 1.8), "medium": (3, 2.2), "strong": (5, 2.8)}
 MIN_BITRATE = 64000            # floor for HE-AAC or very low bitrate sources
 LOSSLESS_BITRATE = 128000      # used when the source is not lossy
 MIN_CHUNK_SECONDS = 60.0       # multi-core: do not make chunks shorter than this
+MIN_PIECE_SECONDS = 600.0      # long MP3s are cut up for more cores, but not finer than this
 PREROLL_SECONDS = 2.0          # multi-core: lets filters settle before the chunk starts
 MEASURE_SPOTS = 12
 MEASURE_SPOT_SECONDS = 45.0
@@ -603,6 +604,23 @@ def _run_parts(work, count, workers, runner):
     return [e for f in futures for e in f.result()]
 
 
+def _encode_piece(tools, source, filters, bitrate, dest, start, end, runner, what, on_seconds, extra=()):
+    """Encode start-end of a file (end None = to its end). Returns (errors, seconds made).
+
+    It starts a little early and trims that off again, so the filters have settled by the cut.
+    """
+    preroll = min(PREROLL_SECONDS, start)
+    before = ["-ss", "%.6f" % (start - preroll)]
+    trim = "atrim=start=%.6f" % preroll
+    if end is not None:
+        before += ["-t", "%.6f" % (preroll + end - start + 1.0)]
+        trim += ":end=%.6f" % (preroll + end - start)
+    args = _encode_args(tools, source, "%s,%s,asetpts=PTS-STARTPTS" % (filters, trim), bitrate, dest, before)
+    args[-1:-1] = extra
+    errors = _run_ffmpeg(args, runner, what, on_seconds)
+    return errors, probe(dest, tools, runner).duration
+
+
 def encode_multi(info, filters, bitrate, dest, chunks, work_dir, tools, runner, on_fraction):
     done = [0.0] * len(chunks)
     failed = threading.Event()
@@ -612,13 +630,7 @@ def encode_multi(info, filters, bitrate, dest, chunks, work_dir, tools, runner, 
             return []
         start, end = chunks[i]
         length = end - start
-        preroll = min(PREROLL_SECONDS, start)
         last = i == len(chunks) - 1
-        before = ["-ss", "%.6f" % (start - preroll)]
-        trim = "atrim=start=%.6f" % preroll
-        if not last:
-            before += ["-t", "%.6f" % (preroll + length + 1.0)]
-            trim += ":end=%.6f" % (preroll + length)
         dest_chunk = os.path.join(work_dir, "chunk_%03d.m4a" % i)
 
         def on_seconds(s):
@@ -626,11 +638,8 @@ def encode_multi(info, filters, bitrate, dest, chunks, work_dir, tools, runner, 
             on_fraction(sum(done) / info.duration)
 
         try:
-            errors = _run_ffmpeg(
-                _encode_args(tools, info.path, "%s,%s,asetpts=PTS-STARTPTS" % (filters, trim),
-                             bitrate, dest_chunk, before),
-                runner, "Encode of part %d" % (i + 1), on_seconds)
-            got = probe(dest_chunk, tools, runner).duration
+            errors, got = _encode_piece(tools, info.path, filters, bitrate, dest_chunk, start, None if last else end,
+                                        runner, "Encode of part %d" % (i + 1), on_seconds)
             if abs(got - length) > 0.2:
                 raise CleanerError("Part %d is %.2fs long, expected %.2fs." % (i + 1, got, length))
             return errors
@@ -678,56 +687,128 @@ def rewrite_chapters(source, chapters, dest, work_dir, tools, runner, on_seconds
         write_tag_block(dest, block)
 
 
-def encode_joined(info, filters, bitrate, dest, workers, work_dir, tools, runner, on_fraction):
+def plan_pieces(parts, jobs):
+    """How many pieces to cut each file of a joined book into, so every core has work."""
+    total = sum(length for _, length in parts)
+    if len(parts) >= jobs or total <= 0:
+        return [1] * len(parts)
+    return [max(1, min(round(jobs * length / total), int(length // MIN_PIECE_SECONDS))) for _, length in parts]
+
+
+def _quiet_spot(path, target, level, tools, runner):
+    """The middle of the longest pause near a time, so a cut there cannot be heard."""
+    begin, best, began = max(0.0, target - 45), (0.0, target), [None]
+
+    def on_line(line):
+        nonlocal best
+        key, _, value = line.partition("=")
+        if key == "lavfi.silence_start":
+            began[0] = max(0.0, _num(value))
+        elif key == "lavfi.silence_end" and began[0] is not None:
+            a, b = began[0], _num(value)
+            best = max(best, (b - a, begin + (a + b) / 2))
+            began[0] = None
+    runner.run([tools.ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-ss", "%.3f" % begin, "-t", "90",
+                "-i", path, "-map", "0:a:0", "-af",
+                "silencedetect=n=%.1fdB:d=0.2,ametadata=mode=print:file=-" % level, "-f", "null", "-"],
+               on_line=on_line)
+    return best[1]
+
+
+def _cut_file(path, count, level, rate, copy, tools, runner):
+    """Returns (file to read, [(start, end or None), ...]). MP3s are first copied to `copy`,
+
+    a format with an index: jumping around in an MP3 itself is slow and not exact.
+    """
+    if path.lower().endswith(".mp3"):
+        _run_ffmpeg([tools.ffmpeg, *FFMPEG_QUIET, "-loglevel", "level+error", "-y", "-i", path, "-map", "0:a:0",
+                     "-map_metadata", "-1", "-c", "copy", copy], runner, "Preparing %s" % os.path.basename(path))
+        path = copy
+    length, frame = probe(path, tools, runner).duration, 1024.0 / rate
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        cuts = list(pool.map(lambda n: _quiet_spot(path, length * n / count, level, tools, runner),
+                             range(1, count)))
+    runner.check()
+    cuts = [0.0] + sorted(round(c / frame) * frame for c in cuts)
+    return path, list(zip(cuts, cuts[1:] + [None]))
+
+
+def encode_joined(info, filters, bitrate, dest, workers, work_dir, tools, runner, on_fraction, pieces=None,
+                  level=-45.0):
     """Clean every file of a joined book and put them together. Returns (what to expect, errors).
+
+    pieces: from plan_pieces(), to cut long files up. level: dB that counts as silence.
 
     MP3 headers often give the wrong length, so each file's real length is counted, and the
     chapters are placed where the finished parts really start.
     """
     count = len(info.parts)
-    done, real, made = [0.0] * count, [0.0] * count, [0.0] * count
+    real = [0.0] * count
     failed = threading.Event()
+    shape = ["-ar", str(info.sample_rate), "-ac", str(info.channels)]
+    # Each job is (file number, None) to count its real length, or (file number, file to read, start, end).
+    jobs, pieces = [], pieces or [1] * count
+    for i, (path, length) in enumerate(info.parts):
+        jobs.append((i, None))
+        source, cuts = path, [(0.0, None)]
+        if pieces[i] > 1:
+            source, cuts = _cut_file(path, pieces[i], level, info.sample_rate,
+                                     os.path.join(work_dir, "whole_%04d.mka" % i), tools, runner)
+        jobs += [(i, source, a, b) for a, b in cuts]
+    done, made = [0.0] * len(jobs), [0.0] * len(jobs)
 
-    def encode_part(i):
+    def encode_part(n):
         if failed.is_set():
             return []
-        path, length = info.parts[i]
+        i, source, *span = jobs[n]
+        name, length = os.path.basename(info.parts[i][0]), info.parts[i][1]
 
         def on_seconds(s):
-            done[i] = min(s, length)
+            done[n] = s
             on_fraction(sum(done) / info.duration)
         try:
-            real[i], errors = decode_check(path, tools, runner)
-            if real[i] <= 0:
-                raise CleanerError("%s cannot be played: %s" % (os.path.basename(path), errors[0]))
-            part = os.path.join(work_dir, "part_%04d.m4a" % i)
-            args = _encode_args(tools, path, filters, bitrate, part)
-            args[-1:-1] = ["-ar", str(info.sample_rate), "-ac", str(info.channels)]
-            _run_ffmpeg(args, runner, "Encode of %s" % os.path.basename(path), on_seconds)
-            made[i] = probe(part, tools, runner).duration
-            if abs(made[i] - real[i]) > 0.2:
-                raise CleanerError("%s came out %.2fs long, expected %.2fs."
-                                   % (os.path.basename(path), made[i], real[i]))
-            done[i] = length
-            return ["%s: %s" % (os.path.basename(path), e) for e in errors[:1]]
+            if source is None:
+                real[i], errors = decode_check(info.parts[i][0], tools, runner)
+                if real[i] <= 0:
+                    raise CleanerError("%s cannot be played: %s" % (name, errors[0]))
+                return ["%s: %s" % (name, e) for e in errors[:1]]
+            part = os.path.join(work_dir, "part_%04d.m4a" % n)
+            start, end = span
+            if start == 0 and end is None:
+                args = _encode_args(tools, source, filters, bitrate, part)
+                args[-1:-1] = shape
+                _run_ffmpeg(args, runner, "Encode of %s" % name, on_seconds)
+                made[n] = probe(part, tools, runner).duration
+            else:
+                _, made[n] = _encode_piece(tools, source, filters, bitrate, part, start, end, runner,
+                                           "Encode of %s" % name, on_seconds, shape)
+                if end is not None and abs(made[n] - (end - start)) > 0.2:
+                    raise CleanerError("A piece of %s came out %.2fs long, expected %.2fs."
+                                       % (name, made[n], end - start))
+            return []
         except BaseException:
             if not failed.is_set():
                 failed.set()
                 runner.kill_children()
             raise
 
-    errors = _run_parts(encode_part, count, workers, runner)
+    errors = _run_parts(encode_part, len(jobs), workers, runner)
+    lengths = [sum(m for m, job in zip(made, jobs) if job[0] == i) for i in range(count)]
+    for (path, _), got, want, n in zip(info.parts, lengths, real, pieces):
+        if abs(got - want) > 0.2 + PAD_PER_PART * (n - 1):
+            raise CleanerError("%s came out %.2fs long, expected %.2fs." % (os.path.basename(path), got, want))
     expected = replace(info, duration=sum(real))
     if info.own_chapters:
         set_chapters(expected, [(c.start, c.title) for c in info.chapters])
     elif count > 1:
-        starts = [sum(made[:i]) for i in range(count + 1)]
+        starts = [sum(lengths[:i]) for i in range(count + 1)]
         expected.chapters = [Chapter(c.title, a, b)
                              for c, a, b in zip(info.chapters, starts, starts[1:])]
 
     with open(os.path.join(work_dir, "concat.txt"), "w", encoding="utf-8") as f:
-        for i in range(count):
-            f.write("file 'part_%04d.m4a'\n" % i)
+        for n, job in enumerate(jobs):
+            if job[1] is not None:
+                f.write("file 'part_%04d.m4a'\n" % n)
     _write_meta(os.path.join(work_dir, "meta.txt"), info.tags, expected.chapters)
     args = [tools.ffmpeg, *FFMPEG_QUIET, "-loglevel", "level+error", "-y", "-f", "concat", "-safe", "0",
             "-i", "concat.txt", "-i", "meta.txt"]
@@ -834,6 +915,117 @@ def copy_metadata(info, staged):
         write_tag_block(staged, block)
 
 
+# Title, author and so on, as the user can edit them. Players differ in where they look: Voice
+# for Android shows the album as the book's name, the composer as narrator, and reads the series
+# from the "movement" tags; Audiobookshelf also knows SERIES and SERIES-PART.
+DETAILS = ("title", "artist", "narrator", "series", "part", "year")
+_TEXT_TAGS = {"title": (b"\xa9alb", b"\xa9nam"), "artist": (b"\xa9ART",), "narrator": (b"\xa9wrt",),
+              "series": (b"\xa9mvn",), "year": (b"\xa9day",)}
+
+
+def _atom(name, data):
+    return (len(data) + 8).to_bytes(4, "big") + name + data
+
+
+def _tag_items(block):
+    """[(name, raw atom)] of a tag block. Free-form tags are named like b"----:SERIES"."""
+    items = []
+    for name, a, size in _atoms(block, 8, len(block)):
+        raw = block[a:a + size]
+        if name == b"----":
+            for kind, b, size2 in _atoms(raw, 8, size):
+                if kind == b"name":
+                    name = b"----:" + raw[b + 12:b + size2].upper()
+        items.append((name, raw))
+    return items
+
+
+def _tag_data(raw):
+    return next((raw[a + 16:a + size] for kind, a, size in _atoms(raw, 8, len(raw)) if kind == b"data"), b"")
+
+
+def read_details(info):
+    """The editable details of an opened book, as {name: text}."""
+    tags = info.tags
+    got = {"title": tags.get("album") or tags.get("title", ""), "artist": tags.get("artist", ""),
+           "narrator": tags.get("composer") or tags.get("narrator", ""),
+           "series": tags.get("series") or tags.get("mvnm", ""),
+           "part": tags.get("series-part") or tags.get("mvin", "").split("/")[0], "year": tags.get("date", "")}
+    if not info.joined:
+        items = dict(_tag_items(read_tag_block(info.path) or b""))
+        text = {k: _tag_data(v).decode("utf-8", "replace") for k, v in items.items()
+                if k in (b"\xa9mvn", b"----:SERIES", b"----:SERIES-PART")}
+        number = int.from_bytes(_tag_data(items.get(b"\xa9mvi", b"")), "big")
+        got["series"] = text.get(b"----:SERIES") or text.get(b"\xa9mvn") or got["series"]
+        got["part"] = text.get(b"----:SERIES-PART") or (str(number) if number else "") or got["part"]
+    return {k: v.strip() for k, v in got.items()}
+
+
+def read_cover(info, tools, runner, work_dir):
+    """Path of a picture file with the book's cover, or ""."""
+    if info.cover_file or info.cover_index < 0:
+        return info.cover_file
+    dest = os.path.join(work_dir, "cover_%s.png" % uuid.uuid4().hex[:8])
+    _run_ffmpeg([tools.ffmpeg, *FFMPEG_QUIET, "-loglevel", "level+error", "-y", "-i", info.parts[0][0], "-map",
+                 "0:%d" % info.cover_index, "-frames:v", "1", "-update", "1", dest], runner, "Reading the cover")
+    return dest
+
+
+def prepare_cover(picture, dest, tools, runner):
+    """Turn any picture into a JPEG of a sensible size."""
+    _run_ffmpeg([tools.ffmpeg, *FFMPEG_QUIET, "-loglevel", "level+error", "-y", "-i", picture, "-map", "0:v:0", "-vf",
+                 "scale=w='min(1400,iw)':h='min(1400,ih)':force_original_aspect_ratio=decrease,format=yuvj420p",
+                 "-frames:v", "1", "-q:v", "2", "-c:v", "mjpeg", "-f", "image2", "-update", "1", dest],
+                runner, "Reading the picture")
+
+
+def write_details(path, details):
+    """Change tags of a finished file. details: any of DETAILS, and "cover" (a JPEG file)."""
+    block = read_tag_block(path)
+    if block is None:
+        raise CleanerError("Could not write the details: the file has no tags at all")
+    items = _tag_items(block)
+
+    def put(name, raw):
+        """Replace a tag where it stands, add it, or remove it (raw None)."""
+        at = next((i for i, (n, _) in enumerate(items) if n == name), len(items))
+        items[:] = [x for x in items if x[0] != name]
+        if raw:
+            items.insert(at, (name, raw))
+
+    def data(kind, value):
+        return _atom(b"data", kind.to_bytes(4, "big") + bytes(4) + value)
+
+    def free(name, text):
+        put(b"----:" + name, text and _atom(b"----", _atom(b"mean", bytes(4) + b"com.apple.iTunes")
+                                            + _atom(b"name", bytes(4) + name) + data(1, text.encode("utf-8"))))
+    for key, text in details.items():
+        for name in _TEXT_TAGS.get(key, ()):
+            put(name, text and _atom(name, data(1, text.encode("utf-8"))))
+        if key == "artist" and any(n == b"aART" for n, _ in items):
+            put(b"aART", text and _atom(b"aART", data(1, text.encode("utf-8"))))
+        elif key == "series":
+            free(b"SERIES", text)
+        elif key == "part":
+            free(b"SERIES-PART", text)
+            whole = re.fullmatch(r"\d{1,4}", text) and int(text)      # "2.5" only fits the other tag
+            put(b"\xa9mvi", whole and _atom(b"\xa9mvi", data(21, whole.to_bytes(2, "big"))))
+        elif key == "cover" and text:
+            with open(text, "rb") as f:
+                put(b"covr", _atom(b"covr", data(13, f.read())))
+    write_tag_block(path, _atom(b"ilst", b"".join(raw for _, raw in items)))
+
+
+def with_details(info, details):
+    """What verify() should expect once the details are written."""
+    tags = dict(info.tags)
+    if "title" in details:
+        tags.update(title=details["title"], album=details["title"])
+    if "artist" in details:
+        tags["artist"] = details["artist"]
+    return replace(info, tags=tags, cover_file=details.get("cover") or info.cover_file)
+
+
 # ---------------------------------------------------------------- verification
 
 def verify(original, staged, tolerance, tools, runner, on_fraction=None):
@@ -888,12 +1080,24 @@ def is_ours(path):
     return name.startswith((PREFIX.lower(), STAGED_PREFIX))
 
 
-def collect_books(paths):
+def maybe_several(folder):
+    """Could the files in this folder be separate books? False if they are clearly parts of one."""
+    parts = folder_parts(folder)
+    if len(parts) < 2 or os.path.dirname(parts[0]) != folder:      # "CD 1", "CD 2" are one book
+        return False
+    names = [os.path.splitext(os.path.basename(p))[0] for p in parts]
+    numbered = all(re.match(r"\d", n) for n in names) or len({re.sub(r"\d+", "", n).casefold() for n in names}) == 1
+    return not numbered or sum(map(os.path.getsize, parts)) / len(parts) > 80e6
+
+
+def collect_books(paths, separate=()):
     """Expand files and folders to a list of books. Folder scans skip CLEANED_ files.
 
-    A folder of MP3s (also spread over "CD 1", "CD 2"...) is one book, listed as the folder.
+    A folder of MP3s (also spread over "CD 1", "CD 2"...) is one book, listed as the folder,
+    unless the folder is in `separate`: then every file in it is a book.
     """
     books = []
+    separate = {os.path.normcase(os.path.abspath(f)) for f in separate}
     for p in paths:
         p = os.path.abspath(p)
         if os.path.isdir(p):
@@ -903,11 +1107,12 @@ def collect_books(paths):
                 parts = folder_parts(folder)
                 if parts:
                     # A lone MP3 is a book by itself, named after the file and not the folder.
-                    books.append(parts[0] if len(parts) == 1 else folder)
+                    books += parts if len(parts) == 1 or os.path.normcase(folder) in separate else [folder]
                     dirs[:] = [d for d in dirs if not DISC_FOLDER.fullmatch(d)]
                 else:
                     books += [os.path.join(folder, n) for n in files if n.lower().endswith(MP4_TYPES)]
-        elif p.lower().endswith(".mp3") and len(folder_parts(os.path.dirname(p))) > 1:
+        elif (p.lower().endswith(".mp3") and os.path.normcase(os.path.dirname(p)) not in separate
+              and len(folder_parts(os.path.dirname(p))) > 1):
             books.append(os.path.dirname(p))      # one of several: they belong together
         else:
             books.append(p)
@@ -1039,15 +1244,17 @@ def check_input(path):
         raise CleanerError("File not found: %s" % path)
 
 
-def process_book(original, options, tools, runner=None, log=None, progress=None, chapters=None):
+def process_book(original, options, tools, runner=None, log=None, progress=None, chapters=None,
+                 details=None):
     """Process one book. Always returns a Result; never raises for a bad book.
 
     chapters: [(start second, title)] to use instead of the book's own.
+    details: {name: text} to change, see write_details().
 
     log(text) and progress(fraction 0-1, text) may be called from worker threads.
     """
     return _guarded(original, runner, log, progress, lambda original, *rest: _process(
-        original, options, tools, *rest, chapters))
+        original, options, tools, *rest, chapters, details))
 
 
 def add_chapters(finished, chapters, tools, runner=None, log=None, progress=None):
@@ -1084,6 +1291,44 @@ def _add_chapters(finished, chapters, tools, runner, log, progress, result, left
     _swap_in(staged, finished)
     result.output, result.status = finished, "PASS"
     progress(1.0, "Done")
+
+
+def set_details(finished, details, tools, runner=None, log=None):
+    """Change title, author, cover... of a finished CLEANED_ file. Sound and chapters stay. Returns a Result."""
+    return _guarded(finished, runner, log, None, lambda finished, *rest: _set_details(
+        finished, details, tools, *rest))
+
+
+def _set_details(finished, details, tools, runner, log, progress, result, leftovers):
+    if not is_ours(finished):
+        raise CleanerError("Only a %s file can be changed, never an original." % PREFIX)
+    before = probe(finished, tools, runner)
+    folder, size = os.path.dirname(finished), os.path.getsize(finished)
+    result.size_before = result.size_after = size
+    result.runtime_before, want = before.duration, with_details(before, details)
+    check_disk_space([(folder, size + 50e6)])
+    staged = os.path.join(folder, STAGED_PREFIX + uuid.uuid4().hex[:8] + ".tmp.m4b")
+    leftovers.append(staged)
+    log("Changing the details of %s (the sound is not touched)" % os.path.basename(finished))
+    shutil.copyfile(finished, staged)
+    write_details(staged, details)
+    # The sound lies before the index and was copied as it is, so only the index needs checking.
+    after = probe(staged, tools, runner)
+    result.runtime_after = after.duration
+    if (_read_moov(staged)[0] != _read_moov(finished)[0] or after.chapters != before.chapters
+            or after.duration != before.duration):
+        result.issues.append("The sound or chapters changed")
+    for tag in ("title", "artist", "album"):
+        if want.tags.get(tag, "") != after.tags.get(tag, ""):
+            result.issues.append("%s was not saved" % tag.capitalize())
+    if want.has_cover and not after.has_cover:
+        result.issues.append("Cover is missing")
+    if result.issues:
+        return
+    result.size_after = os.path.getsize(staged)
+    runner.check()
+    _swap_in(staged, finished)
+    result.output, result.status = finished, "PASS"
 
 
 def _guarded(path, runner, log, progress, work):
@@ -1169,7 +1414,8 @@ def make_preview(original, o, start, seconds, dest_dir, tools, runner, gain_cach
     return numbers
 
 
-def _process(original, o, tools, runner, log, progress, result, leftovers, chapters=None):
+def _process(original, o, tools, runner, log, progress, result, leftovers, chapters=None,
+             details=None):
     check_input(original)
     final = output_path(original, o)
     out_dir = os.path.dirname(final)
@@ -1197,6 +1443,7 @@ def _process(original, o, tools, runner, log, progress, result, leftovers, chapt
 
     filters, bitrate = "", 0
     chunks = [(0.0, info.duration)]
+    pieces = [1] * len(info.parts)      # joined books: how many pieces each file is cut into
     if o.repair_only:
         need_out, need_temp = os.path.getsize(final), 0
     else:
@@ -1209,6 +1456,8 @@ def _process(original, o, tools, runner, log, progress, result, leftovers, chapt
         result.bitrate = bitrate
         if info.joined:
             log("%d file(s) will become one book" % len(info.parts))
+            if o.multicore:
+                pieces = plan_pieces(info.parts, o.jobs)
         elif o.multicore:
             chunks = plan_chunks(info.chapters, info.duration, o.jobs, info.sample_rate)
             if len(chunks) < 2:
@@ -1216,6 +1465,7 @@ def _process(original, o, tools, runner, log, progress, result, leftovers, chapt
         result.chunks = len(chunks)
         need_out = bitrate / 8 * info.duration
         need_temp = need_out if len(chunks) > 1 or info.joined or info.own_chapters else 0
+        need_temp += sum(os.path.getsize(p) for (p, _), n in zip(info.parts, pieces) if n > 1)
 
     temp_root = o.temp_dir or tempfile.gettempdir()
     margin = 50e6
@@ -1227,7 +1477,7 @@ def _process(original, o, tools, runner, log, progress, result, leftovers, chapt
     leftovers.append(staged)
 
     # Where checking starts on the progress bar, from timed runs, so the time left stays steady.
-    workers = min(o.jobs, len(info.parts)) if info.joined and o.multicore else 1
+    workers = min(o.jobs, sum(pieces)) if info.joined and o.multicore else 1
     checked_from = 0.1 if o.repair_only else 0.64 if len(chunks) > 1 or workers > 1 else 0.88
     if o.repair_only and info.own_chapters:
         log("Adding %d chapters to %s (no re-encode)" % (len(info.chapters), os.path.basename(final)))
@@ -1271,8 +1521,9 @@ def _process(original, o, tools, runner, log, progress, result, leftovers, chapt
 
         if info.joined:
             info, errors = encode_joined(info, filters, bitrate, staged, workers, work_dir,
-                                         tools, runner, on_encode)
-            result.runtime_before, result.chunks = info.duration, len(info.parts)
+                                         tools, runner, on_encode, pieces,
+                                         -45.0 if result.loudness_before is None else result.loudness_before - 22)
+            result.runtime_before, result.chunks = info.duration, sum(pieces)
         elif len(chunks) > 1:
             errors = encode_multi(info, filters, bitrate, staged, chunks, work_dir,
                                   tools, runner, on_encode)
@@ -1291,13 +1542,16 @@ def _process(original, o, tools, runner, log, progress, result, leftovers, chapt
             rewrite_chapters(plain, info.chapters, staged, work_dir, tools, runner)
             _remove(plain)
         copy_metadata(info, staged)
+    if details:
+        write_details(staged, details)
+        info = with_details(info, details)
 
     log("Verifying")
     # A file being repaired may have been made multi-core, so it gets the wider limit.
     wide = o.repair_only or len(chunks) > 1
     limit = RUNTIME_TOLERANCE_MULTI if wide else RUNTIME_TOLERANCE_SINGLE
     if info.joined:
-        limit += PAD_PER_PART * len(info.parts)
+        limit += PAD_PER_PART * sum(pieces)
     issues, runtime = verify(info, staged, limit,
                              tools, runner,
                              lambda f: progress(

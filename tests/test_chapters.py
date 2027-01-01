@@ -51,6 +51,45 @@ class TextTests(unittest.TestCase):
         self.assertEqual([n for _, n, _ in chapters._in_order(said)], [1, 2, 3, 5, 6])
 
 
+class MissingNumberTests(unittest.TestCase):
+    """Speech recognition often skips a lone number and starts at the next sentence."""
+
+    def book(self, said):
+        """said: (words heard, words heard alone) for each number; every one is followed by its story."""
+        pauses, alone, at = [], {}, 10.0
+        for words, short in said:
+            head = chapters.Pause(at, at + 3.8, 0.6, words)
+            pauses += [head, chapters.Pause(at + 4.4, at + 7.1, 30.0, "He walked on.")]
+            alone[head.end] = short
+            at += 100
+        listener = mock.Mock()
+        listener.hear = lambda when, seconds: alone[when]
+        after = {id(p): q for p, q in zip(pauses, pauses[1:])}
+        return pauses, after, listener
+
+    def test_listens_again_to_the_word_alone(self):
+        good = [("%d. He" % n, "") for n in range(1, 9)]
+        good[3] = ("He walked on.", "Four.")
+        good[5] = ("He walked on.", "Sick.")         # misheard, but it has the usual pauses
+        pauses, after, listener = self.book(good)
+        chain = chapters._fill(chapters._chain(pauses), pauses, after, listener, 2)
+        self.assertEqual([n for _, n, _ in chain], list(range(1, 9)))
+        self.assertEqual([p.start for p, _, _ in chain], [10 + 100 * i for i in range(8)])
+
+    def test_two_candidates_for_one_number_are_not_guessed(self):
+        good = [("%d. He" % n, "") for n in (1, 2, 3, 4)] + [("He", "So.")] * 2 + [("6. He", "")]
+        pauses, after, listener = self.book(good)
+        chain = chapters._fill(chapters._chain(pauses), pauses, after, listener, 2)
+        self.assertEqual([n for _, n, _ in chain], [1, 2, 3, 4, 6])
+
+    def test_numbers_start_again_in_each_part(self):
+        said = []
+        for part in ("One", "Two", "Three"):
+            said += [("Part %s. Name" % part, "")] + [("%d. He" % n, "") for n in (1, 2, 3)]
+        pauses, _, _ = self.book(said)
+        self.assertEqual([n for _, n, _ in chapters._chain(pauses)], [1, 2, 3] * 3)
+
+
 class FindTests(test_core.BookCase):
     def test_finds_spoken_numbers(self):
         """Six 'chapters' with long pauses, scene breaks between them, and one number not understood."""

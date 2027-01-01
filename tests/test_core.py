@@ -399,6 +399,32 @@ class JoinTests(BookCase):
         self.assertTrue(core.already_done(folder, core.Options(), TOOLS, core.Runner()))
         self.assertEqual(core.collect_books([folder]), [folder])      # the result is not picked up
 
+    def test_long_mp3_is_cut_up_for_more_cores(self):
+        folder = os.path.join(self.dir, "Long")
+        os.mkdir(folder)
+        mp3 = os.path.join(folder, "Whole Book.mp3")
+        # A rising tone with short pauses: any sound lost, doubled or moved at a join shows up.
+        ff("-f", "lavfi", "-i", "aevalsrc='0.2*sin(2*PI*(300*t+2*t*t))*gt(mod(t,7),0.6)':s=44100:d=200", "-b:a", "64k",
+           "-metadata", "title=Long One", mp3)
+        before = sha(mp3)
+        chapters = [(0, "A"), (63, "B"), (130.5, "C")]
+        with mock.patch.object(core, "MIN_PIECE_SECONDS", 20):
+            self.assertEqual(core.plan_pieces([(mp3, 200)], 4), [4])
+            self.assertEqual(core.plan_pieces([(mp3, 150), (mp3, 50)], 4), [3, 1])
+            self.assertEqual(core.plan_pieces([(mp3, 10)] * 9, 4), [1] * 9)
+            r = core.process_book(mp3, core.Options(multicore=True, jobs=4, denoise_on=False), TOOLS, chapters=chapters,
+                                  details={"artist": "Ann", "year": "1999"})
+        self.assertPass(r)
+        self.assertEqual(r.chunks, 4)
+        for at in (5, 46.5, 52, 95.5, 101.5, 145, 150.5, 195):     # both sides of each join, not in a pause
+            self.assertAlmostEqual(pitch(r.output, at - 0.5), 300 + 4 * at, delta=8)
+        info = core.probe(r.output, TOOLS, core.Runner())
+        self.assertEqual([(round(c.start, 1), c.title) for c in info.chapters], chapters)
+        self.assertEqual((info.tags["title"], info.tags["artist"], info.tags["date"]), ("Long One", "Ann", "1999"))
+        self.assertEqual(sha(mp3), before)
+        self.assertEqual(sorted(os.listdir(folder)), ["CLEANED_Whole Book.m4b", "Whole Book.mp3"])
+        self.assertEqual(core.set_details(mp3, {"title": "x"}, TOOLS).status, "FAIL")      # never an original
+
     def test_disc_folders_and_repeated_titles(self):
         folder = os.path.join(self.dir, "Discs")
         self.make_folder(2, os.path.join(folder, "CD 1"), title="Same")

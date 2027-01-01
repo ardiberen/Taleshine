@@ -289,6 +289,80 @@ class WindowTests(unittest.TestCase):
                 self.wait(lambda: not a.busy())
             self.assertEqual(ask.call_count, 3)
 
+    def test_details_page(self):
+        a = self.app
+        self.add(self.book)
+        a.show_page("details")
+        self.wait(lambda: a.dt_base is not None)
+        self.assertEqual(a.v_dt["artist"].get(), "Ann O'Author")
+        a.v_dt["title"].set("New “Title” é")
+        a.v_dt["series"].set("Saga")
+        a.v_dt["part"].set("3")
+        picture = os.path.join(self.dir, "new cover.png")
+        test_core.ff("-f", "lavfi", "-i", "color=blue:s=900x1600", "-frames:v", "1", "-update", "1", picture)
+        a.take_cover(picture)
+        os.remove(picture)                   # the app keeps its own copy
+        a.save_details()
+        self.assertFalse(a.busy())
+        self.assertEqual(set(list(store.load_details().values())[0]), {"title", "series", "part", "cover"})
+        a.start()
+        self.wait(lambda: not a.busy())
+        self.assertEqual(a.books[0].status, "PASS", a.log_box.get("1.0", "end"))
+        out = os.path.join(self.books, "CLEANED_One.m4b")
+
+        def now():
+            return core.read_details(core.probe(out, a.tools, core.Runner()))
+        got = now()
+        self.assertEqual([got[k] for k in ("title", "artist", "narrator", "series", "part")],
+                         ["New “Title” é", "Ann O'Author", "Nar Rator", "Saga", "3"])
+        # On a finished book they go straight in, from the original or the CLEANED_ file.
+        sound = test_core.audio_md5(out)
+        a.v_dt["part"].set("2.5")
+        a.save_details()
+        self.wait(lambda: not a.busy())
+        self.assertIn("Done.", a.dt_lbl.cget("text"))
+        self.assertEqual(now()["part"], "2.5")
+        a._pick_detail_book(out)
+        self.wait(lambda: a.dt_base is not None)
+        self.assertEqual(a.v_dt["title"].get(), "New “Title” é")
+        a.v_dt["artist"].set("Someone Else")
+        a.save_details()
+        self.wait(lambda: not a.busy())
+        self.assertEqual((now()["artist"], now()["part"]), ("Someone Else", "2.5"))
+        self.assertEqual(test_core.audio_md5(out), sound)
+        self.assertEqual(a._detail_changes(self.book)["artist"], "Someone Else")
+        a.v_dt["title"].set(" ")
+        a.save_details()
+        self.assertIn("needs a title", a.dt_lbl.cget("text"))
+
+    def test_asks_one_book_or_several(self):
+        import app
+        a = self.app
+        folder = os.path.join(self.dir, "Mixed")
+        os.mkdir(folder)
+        files = [os.path.join(folder, n) for n in ("Dune.mp3", "Emma.mp3")]
+        for f in files:
+            test_core.ff("-f", "lavfi", "-i", "sine=d=3", f)
+        with mock.patch.object(app.messagebox, "askyesnocancel", return_value=None) as ask:
+            a.add_paths([folder])
+            self.assertEqual(a.books, [])
+            ask.return_value = False
+            a.add_paths([files[1]])
+            self.assertEqual([b.path for b in a.books], [files[1]])
+            a.clear_books()
+            a.add_paths([folder])
+            self.assertEqual([b.path for b in a.books], files)
+            a.clear_books()
+            ask.return_value = True
+            a.add_paths([files[0]])
+            self.assertEqual([b.path for b in a.books], [folder])
+            self.assertEqual(ask.call_count, 4)
+            a.clear_books()
+            for f, n in zip(files, ("01 Start.mp3", "02 End.mp3")):
+                os.rename(f, os.path.join(folder, n))
+            a.add_paths([folder])            # clearly one book: no question
+            self.assertEqual(ask.call_count, 4)
+
     def test_presets_and_options(self):
         a = self.app
         self.assertEqual(a.v_preset.get(), "Recommended")

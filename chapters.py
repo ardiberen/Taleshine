@@ -84,7 +84,7 @@ _UNITS = ("zero one two three four five six seven eight nine ten eleven twelve t
           "sixteen seventeen eighteen nineteen").split()
 _TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
 _WORD = {w: i for i, w in enumerate(_UNITS)} | {w: 20 + 10 * i for i, w in enumerate(_TENS)}
-_NAMED = ("prologue|epilogue|introduction|foreword|preface|appendix|interlude|afterword|prelude|"
+_NAMED = ("prolog(?:ue)?|epilogues?|postscript|introduction|foreword|preface|appendix|interlude|afterword|prelude|"
           "author's note|acknowledgements|acknowledgments")
 
 
@@ -137,6 +137,7 @@ def read_heading(text):
 
 def _tidy(text):
     text = re.sub(r"\s+", " ", text).strip(" .,:;-–\"“”")
+    text = re.sub(r"^prolog\b", "Prologue", text, flags=re.I)
     return text[:1].upper() + text[1:]
 
 
@@ -295,12 +296,67 @@ def _find(info, tools, runner, model, on_progress, workers, work_dir):
         hear(extra, 0.85, 0.95)
         long = sorted(long + extra, key=lambda p: p.start)
         chain = _chain(long)
-    on_progress(0.96, "Reading the titles")
     after = {id(p): q for p, q in zip(pauses, pauses[1:])}
+    on_progress(0.95, "Looking for missing chapters")
+    chain = _fill(chain, pauses, after, listener, workers)
+    known = {id(p) for p in long}
+    long = sorted(long + [p for p, _, _ in chain if id(p) not in known], key=lambda p: p.start)
+    on_progress(0.97, "Reading the titles")
     return _suggest(long, chain, listener, workers, after)
 
 
+def _fill(chain, pauses, after, listener, workers):
+    """Look for missing numbers again.
+
+    Speech recognition tends to skip a lone "Ten" and start at the next sentence, so words that
+    stand alone between two pauses are heard once more without what follows.
+    """
+    if len(chain) < 4:
+        return chain
+    def middle(values):
+        return sorted(values)[len(values) // 2]
+    usual = middle([p.length for p, _, _ in chain])
+    follow = middle([after[id(p)].length if id(p) in after else 0 for p, _, _ in chain])
+    short = middle([p.room for p, _, _ in chain]) < 1.5      # numbers stand alone in this book
+    gaps = [(a[0].end, b[0].start, range(a[1] + 1, b[1])) for a, b in zip(chain, chain[1:]) if b[1] - a[1] > 1]
+    if 1 < chain[0][1] <= 4:
+        gaps.insert(0, (-1.0, chain[0][0].start, range(1, chain[0][1])))
+    gaps = [(start, end, wanted, [p for p in pauses if start < p.start < end and p.room <= 1.6
+                                  and p.length >= min(MIN_PAUSE, usual - 0.6) and id(p) in after
+                                  and after[id(p)].length >= SHORT_PAUSE
+                                  and read_heading(p.heard)[0] in ("", "number")][:60]) for start, end, wanted in gaps]
+    alone = {}
+    with ThreadPoolExecutor(workers) as pool:
+        todo = [p for gap in gaps for p in gap[3]]
+        for p, said in zip(todo, pool.map(lambda p: listener.hear(p.end, p.room + 0.5), todo)):
+            alone[id(p)] = read_heading(said)
+    for _, _, wanted, near in gaps:
+        heard = _in_order([(p, alone[id(p)][1], 1) for p in near if alone[id(p)][1] in wanted])
+        left = [n for n in wanted if n not in [h[1] for h in heard]]
+        # Not understood, but spoken with exactly the pauses this narrator gives every number.
+        alike = [p for p in near if short and all(p is not h[0] for h in heard)
+                 and abs(p.length - usual) < 0.45 and abs(after[id(p)].length - follow) < 0.45]
+        if left and len(alike) == len(left):
+            both = sorted(heard + [(p, n, 1) for p, n in zip(alike, left)], key=lambda c: c[0].start)
+            if [c[1] for c in both] == sorted(c[1] for c in both):
+                heard = both
+        chain = chain + heard
+    return sorted(chain, key=lambda c: c[0].start)
+
+
 def _chain(pauses):
+    """The numbered chapters: [(pause, number, weight)]. Numbers may start again in every part."""
+    whole = _one_chain(pauses)
+    parts = [p.start for p in pauses if read_heading(p.heard)[0] in ("part", "book")]
+    if len(parts) < 2:
+        return whole
+    runs = [_one_chain([p for p in pauses if a < p.start < b], 2) for a, b in zip(parts, parts[1:] + [float("inf")])]
+    runs = [r for r in runs if r and r[0][1] <= 2 and r[-1][1] - r[0][1] < len(r) + 2]
+    restarted = [c for r in runs for c in r]
+    return restarted if len(runs) >= 3 and len(restarted) > len(whole) else whole
+
+
+def _one_chain(pauses, least=4):
     numbered = []
     for p in pauses:
         kind, number, _ = read_heading(p.heard)
@@ -316,7 +372,7 @@ def _chain(pauses):
                 chain.append((near[0], want, 1))
     chain.sort(key=lambda c: c[1])
     # a few stray numbers are not a chapter list
-    return chain if len(chain) >= 4 or any(w == 2 for _, _, w in chain) else []
+    return chain if len(chain) >= least or any(w == 2 for _, _, w in chain) else []
 
 
 def _by_length(pauses):
@@ -363,12 +419,17 @@ def _suggest(pauses, chain, listener, workers, after):
             rest = said
         elif number is None:
             rest = ""
+        if not name and kind == "named" and len(said.split()) > 8:
+            rest = said.split()[0]       # "Prologue" and then the story itself
+            return Found(max(0.0, p.end - 0.5), _tidy(rest), True, p.heard)
         rest = _tidy(rest) if alone and p.room >= 1 and len(rest.split()) <= (9 if kind == "number" else 16) else ""
         q = after.get(id(p))
         if name and not rest and p.room < 2.5 and q and q.length < 3 and 0.6 <= q.room <= 6:
             rest = _tidy(listener.hear(q.end, q.room + 0.6))     # "Chapter One" ... "The Title"
             if len(rest.split()) > (9 if kind == "number" else 16):
                 rest = ""
+        if read_number(rest)[0] and not read_number(rest)[1].strip(" ."):
+            rest = ""                    # the next number, not a title
         return Found(max(0.0, p.end - 0.5), ": ".join(x for x in (name, rest) if x) or _tidy(said)[:60],
                      True, p.heard)
     with ThreadPoolExecutor(workers) as pool:
@@ -377,6 +438,11 @@ def _suggest(pauses, chain, listener, workers, after):
     names = [f.title.partition(": ")[2].lower()[:12] for f in found]
     for f, name in zip(found, names):
         if name and names.count(name) >= 3:
+            f.title = f.title.partition(": ")[0]
+    # Titles on only a few chapters are really the first words of those chapters.
+    numbered = [f for f in found if f.title.startswith("Chapter ")]
+    if sum(": " in f.title for f in numbered) * 2 < len(numbered):
+        for f in numbered:
             f.title = f.title.partition(": ")[0]
     # still-missing numbers: offer the longest pause in that stretch, unticked
     used = {id(p) for p in guesses}

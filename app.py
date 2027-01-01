@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
+from PIL import Image
 
 import chapters as finder
 import core
@@ -27,12 +28,14 @@ except ImportError:
     TkinterDnD = None
 
 NAV = [("run", "▶", "Run"), ("audio", "♪", "Audio"), ("preview", "◉", "Preview"),
-       ("chapters", "❡", "Chapters"), ("results", "☰", "Results"), ("settings", "⚙", "Settings")]
+       ("chapters", "❡", "Chapters"), ("details", "✎", "Details"),
+       ("results", "☰", "Results"), ("settings", "⚙", "Settings")]
 PAGE_TEXT = {
     "run": ("Run", "Add your books and press Start. The originals are never changed."),
     "audio": ("Audio", "What happens to the sound. Each switch works on its own."),
     "preview": ("Preview", "Hear 30 seconds before and after, without processing the whole book."),
     "chapters": ("Chapters", "Add chapters to a book that has none, or change the ones it has."),
+    "details": ("Details", "The title, author and cover that your player shows."),
     "results": ("Results", "Finished books, newest first."),
     "settings": ("Settings", "Where files go, speed and tools."),
 }
@@ -45,6 +48,9 @@ PREVIEW_SECONDS = 30
 RESULTS_SHOWN = 40
 CHAPTER_ROWS = 250
 CLIP_SECONDS = 8
+DETAIL_ROWS = (("title", "Title"), ("artist", "Author"), ("narrator", "Narrator"), ("series", "Series"),
+               ("part", "Number in series"), ("year", "Year"))
+COVER_SIZE = 190
 ASK_CHAPTERS_FROM = 30 * 60    # seconds; shorter books are not asked about when they have no chapters
 STATUS_COLORS = {"PASS": ui.OK, "SKIPPED": ui.MUTED, "FAIL": ui.ERROR, "CANCELLED": ui.WARN}
 
@@ -138,6 +144,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.gain_cache = {}
         self.chosen = store.load_chapters()      # book path -> chapter list made on the Chapters page
         self.ch_book, self.ch_rows, self.ch_length = "", [], 0.0
+        self.details = store.load_details()      # book path -> changes made on the Details page
+        self.dt_book, self.dt_base, self.dt_cover, self.dt_picture = "", None, "", None
         self.ch_todo = []          # books whose chapters are being checked before a run
         self.start_waiting = False # Start was pressed while books were still being looked up
 
@@ -175,6 +183,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         self.v_spot = ctk.DoubleVar(self, 0.25)
         self.v_preview = ctk.StringVar(self, "")
         self.v_ch_book = ctk.StringVar(self, "")
+        self.v_dt_book = ctk.StringVar(self)
+        self.v_dt = {key: ctk.StringVar(self) for key, _ in DETAIL_ROWS}
         self.readouts = []         # functions that refresh the number beside each slider
         for var in self.v.values():
             var.trace_add("write", lambda *_: self._options_changed())
@@ -248,6 +258,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             row=0, column=2, padx=(0, 8))
         for key, build in (("run", self._build_run), ("audio", self._build_audio),
                            ("preview", self._build_preview), ("chapters", self._build_chapters),
+                           ("details", self._build_details),
                            ("results", self._build_results),
                            ("settings", self._build_settings)):
             title, sub = PAGE_TEXT[key]
@@ -309,6 +320,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             self._refresh_preview_books()
         if key == "chapters":
             self._refresh_chapter_books()
+        if key == "details":
+            self._refresh_detail_books()
 
     def show_banner(self, text, button, command, error=False):
         self.banner.configure(fg_color=ui.BANNER_ERROR if error else ui.BANNER_WARN)
@@ -523,12 +536,33 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             self.s["last_folder"] = first if os.path.isdir(first) else os.path.dirname(first)
             self.add_paths(paths)
 
-    def add_paths(self, paths):
+    def _expand(self, paths):
+        """The books in these files and folders. Asks when a folder could hold one book or several."""
+        separate = []
+        for folder in core.collect_books(paths):
+            if not os.path.isdir(folder) or not core.maybe_several(folder):
+                continue
+            names = [os.path.basename(p) for p in core.folder_parts(folder)]
+            shown = "\n".join(names[:6]) + ("\nand %d more" % (len(names) - 6) if len(names) > 6 else "")
+            answer = messagebox.askyesnocancel(
+                ui.APP_NAME, "Are these %d files parts of one book?\n\n%s\n\nYes = join them into one book.\n"
+                "No = each file is its own book." % (len(names), shown), parent=self)
+            if answer is None:
+                return []
+            if not answer:
+                separate.append(folder)
+        return core.collect_books(paths, separate)
+
+    def add_paths(self, paths, found=None):
+        """found: the books in paths, if _expand() was already called."""
         if self.busy():
             self.log("Wait for the current job to finish before adding books.", "warn")
             return
+        if found is None:
+            found = self._expand(paths)
+            if not found and core.collect_books(paths):
+                return          # the question was cancelled
         have = {os.path.normcase(b.path) for b in self.books}
-        found = core.collect_books(paths)
         if not found:
             self.log("No original audiobooks found there.", "warn")
         for path in found:
@@ -664,6 +698,9 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                                text="Use these chapters" if self.ch_book not in self.ch_todo
                                else "Use these, next book" if len(self.ch_todo) > 1 else "Use these and start")
         self.btn_own.configure(state="normal" if ready and self._chosen(self.ch_book) else "disabled")
+        ready = not busy and self.tools and self.dt_base is not None
+        for w in (self.btn_dt_save, self.btn_dt_cover, *self.dt_entries):
+            w.configure(state="normal" if ready else "disabled")
         self.btn_ch_stop.configure(state="normal" if busy else "disabled")
         mode = self.v["volume_mode"].get()
         for frame, name in ((self.fixed_row, "Fixed"), (self.auto_row, "Auto")):
@@ -727,7 +764,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             self.log_file = None
         self.worker = threading.Thread(target=self._run_books,
                                        args=(todo, o, self.tools, self.runner, self.v_skip.get(),
-                                             {b.path: self._chosen(b.path) for b in todo}),
+                                             {b.path: self._chosen(b.path) for b in todo},
+                                             {b.path: self._detail_changes(b.path) for b in todo}),
                                        daemon=True)
         self.worker.start()
 
@@ -751,7 +789,7 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             self._pick_chapter_book(path, find=True)
         self.show_page("chapters")
 
-    def _run_books(self, todo, options, tools, runner, skip, chosen):
+    def _run_books(self, todo, options, tools, runner, skip, chosen, details):
         """Worker thread. Only touches the window through self.q."""
         keep_awake(True)
         cancelled = False
@@ -779,7 +817,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                                               [x.length for x in todo[n + 1:]])
                         self.q.put(lambda: self._book_progress(b, n, len(todo), fraction, text, left))
                 result = core.process_book(book.path, o, tools, runner,
-                                           lambda t: self.q.put(lambda: self.log(t)), progress, rows)
+                                           lambda t: self.q.put(lambda: self.log(t)), progress, rows,
+                                           details[book.path])
                 self.q.put(lambda b=book, r=result: self._book_done(b, r))
                 if result.status == "CANCELLED":
                     cancelled = True
@@ -1073,7 +1112,9 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                                           initialdir=self.s["last_folder"] or None,
                                           filetypes=[("Audiobooks", "*.m4b *.m4a *.mp3")])
         if path:
-            self._pick_preview_book(core.collect_books([path])[0])
+            found = self._expand([path])
+            if found:
+                self._pick_preview_book(found[0])
             self._refresh_preview_books()
 
     def _pick_preview_book(self, path):
@@ -1262,10 +1303,13 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
                                           initialdir=self.s["last_folder"] or None,
                                           filetypes=[("Audiobooks", "*.m4b *.m4a *.mp3")])
         if path:
+            found = self._expand([path])
+            if not found:
+                return
             self.ch_todo = []
             if not core.is_ours(path):
-                self.add_paths([path])
-            self._pick_chapter_book(core.collect_books([path])[0])
+                self.add_paths([path], found)
+            self._pick_chapter_book(found[0])
             self._refresh_chapter_books()
 
     def _pick_chapter_book(self, path, find=False):
@@ -1571,13 +1615,244 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
         except OSError as e:
             self.log("Could not save the chapters: %s" % e, "warn")
         if not core.is_ours(self.ch_book) and not any(b.path == self.ch_book for b in self.books):
-            self.add_paths([self.ch_book])
+            self.add_paths([self.ch_book], [self.ch_book])
         for b in self.books:
             if b.path == self.ch_book:
                 b.status = "Waiting"
                 self._show_book(b)
                 self._show_detail(b)
         self._refresh_enabled()
+
+    # ------------------------------------------------------------ Details page
+    def _build_details(self, page):
+        sc = self._scroll(page)
+        i = self._card(sc, 0, "Book")
+        i.grid_columnconfigure(0, weight=1)
+        i.grid_columnconfigure(1, weight=0)
+        self.dt_menu = ctk.CTkOptionMenu(i, variable=self.v_dt_book, values=[""], height=36,
+                                         dynamic_resizing=False, command=self._detail_book_picked)
+        self.dt_menu.grid(row=0, column=0, sticky="ew")
+        ui.button(i, "Browse…", self._detail_browse, kind="secondary", width=100).grid(
+            row=0, column=1, padx=(10, 0))
+        self.dt_lbl = ui.label(i, "Pick a book first.", 13, color=ui.MUTED, wrap=640)
+        self.dt_lbl.grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        i = self._card(sc, 1, "Details", "Anything you leave alone stays as it is in the book.")
+        i.grid_columnconfigure(0, weight=0)
+        i.grid_columnconfigure(1, weight=1)
+        side = ctk.CTkFrame(i, fg_color="transparent")
+        side.grid(row=0, column=0, rowspan=len(DETAIL_ROWS) + 1, sticky="n", padx=(0, 22))
+        frame = ctk.CTkFrame(side, width=COVER_SIZE, height=COVER_SIZE, fg_color=ui.SECONDARY, corner_radius=8)
+        frame.pack()
+        frame.pack_propagate(False)
+        self.dt_image = ctk.CTkLabel(frame, text="No cover", text_color=ui.MUTED, font=ui.font(13))
+        self.dt_image.pack(expand=True)
+        self.btn_dt_cover = ui.button(side, "Change cover…", self._pick_cover, kind="secondary",
+                                      width=COVER_SIZE, height=34)
+        self.btn_dt_cover.pack(pady=(10, 0))
+        self.dt_entries = []
+        fields = ctk.CTkFrame(i, fg_color="transparent")
+        fields.grid(row=0, column=1, sticky="new")
+        fields.grid_columnconfigure(1, weight=1)
+        for n, (key, text) in enumerate(DETAIL_ROWS):
+            ui.label(fields, text, 14).grid(row=n, column=0, sticky="w", padx=(0, 14), pady=4)
+            entry = ctk.CTkEntry(fields, textvariable=self.v_dt[key], height=34)
+            entry.grid(row=n, column=1, sticky="ew", pady=4)
+            self.dt_entries.append(entry)
+        self.btn_dt_save = ui.button(fields, "Save details", self.save_details, width=140, height=38)
+        self.btn_dt_save.grid(row=len(DETAIL_ROWS), column=1, sticky="w", pady=(10, 0))
+
+    def _detail_names(self):
+        paths = [b.path for b in self.books]
+        if self.dt_book and self.dt_book not in paths:
+            paths.append(self.dt_book)
+        names = {}
+        for p in paths:
+            name = os.path.basename(p)
+            names[p if name in names else name] = p
+        return names
+
+    def _refresh_detail_books(self):
+        names = self._detail_names()
+        self.dt_menu.configure(values=list(names) or [""])
+        if names and not self.dt_book:
+            self._pick_detail_book(next(iter(names.values())))
+
+    def _detail_book_picked(self, name):
+        path = self._detail_names().get(name)
+        if path and not self.busy():
+            self._pick_detail_book(path)
+        elif self.dt_book:
+            self.v_dt_book.set(os.path.basename(self.dt_book))
+
+    def _detail_browse(self):
+        if self.busy():
+            return
+        path = filedialog.askopenfilename(parent=self, title="Pick a book",
+                                          initialdir=self.s["last_folder"] or None,
+                                          filetypes=[("Audiobooks", "*.m4b *.m4a *.mp3")])
+        found = self._expand([path]) if path else []
+        if found:
+            if not core.is_ours(path):
+                self.add_paths([path], found)
+            self._pick_detail_book(found[0])
+            self._refresh_detail_books()
+
+    def _say_details(self, text, color=ui.MUTED):
+        self.dt_lbl.configure(text=text, text_color=color)
+
+    def _detail_changes(self, path):
+        """What was changed for a book, without a cover that is gone."""
+        changes = dict(self.details.get(os.path.normcase(path), {}))
+        if not os.path.isfile(changes.get("cover", "")):
+            changes.pop("cover", None)
+        return changes
+
+    def _pick_detail_book(self, path):
+        self.dt_book, self.dt_base, self.dt_cover = path, None, ""
+        self.v_dt_book.set(os.path.basename(path))
+        for var in self.v_dt.values():
+            var.set("")
+        self._show_cover("")
+        self._refresh_enabled()
+        self._say_details("Reading…" if self.tools else "The tools are missing. See Settings.")
+        if not self.tools:
+            return
+        tools = self.tools
+
+        def work():
+            base, cover, error = None, "", ""
+            try:
+                info = core.open_book(path, tools, core.Runner())
+                base = core.read_details(info)
+                try:
+                    cover = core.read_cover(info, tools, core.Runner(), self.preview_dir)
+                except core.CleanerError:
+                    pass          # an unreadable picture only means nothing to show
+            except (core.CleanerError, OSError) as e:
+                error = str(e)
+
+            def show():
+                if path != self.dt_book or self.closing:
+                    return
+                if error:
+                    self._say_details(error, ui.ERROR)
+                    return
+                changes = self._detail_changes(path)
+                self.dt_base = base
+                for key, var in self.v_dt.items():
+                    var.set(changes.get(key, base[key]))
+                self.dt_cover = changes.get("cover", "")
+                self._show_cover(self.dt_cover or cover)
+                self._say_details("You changed some details of this book." if changes else
+                                  "These are the details in the file.")
+                self._refresh_enabled()
+            self.q.put(show)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_cover(self, picture):
+        image = None
+        if picture:
+            try:
+                with Image.open(picture) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((COVER_SIZE * 2, COVER_SIZE * 2))
+                scale = COVER_SIZE / max(im.size)
+                image = ctk.CTkImage(im, size=(round(im.width * scale), round(im.height * scale)))
+            except (OSError, ValueError):
+                pass
+        # A new label each time: CustomTkinter cannot take a picture off a label again.
+        frame = self.dt_image.master
+        self.dt_image.destroy()
+        self.dt_picture = image
+        self.dt_image = ctk.CTkLabel(frame, text="" if image else "No cover", image=image, text_color=ui.MUTED,
+                                     font=ui.font(13))
+        self.dt_image.pack(expand=True)
+
+    def _pick_cover(self):
+        path = filedialog.askopenfilename(parent=self, title="Pick a picture",
+                                          filetypes=[("Pictures", "*.jpg *.jpeg *.png *.webp *.bmp")])
+        if path:
+            self.take_cover(path)
+
+    def take_cover(self, path):
+        dest = store.new_cover()
+        try:
+            core.prepare_cover(path, dest, self.tools, core.Runner())
+        except core.CleanerError:
+            self._say_details("That picture can't be read. Try a JPG or PNG.", ui.ERROR)
+            return
+        self.dt_cover = dest
+        self._show_cover(dest)
+        self._say_details("New cover picked. Press Save details to use it.")
+
+    def save_details(self):
+        """Keep the changes for the next run, and put them on the finished book if there is one."""
+        if self.busy() or not self.tools or self.dt_base is None:
+            return
+        path, o, tools = self.dt_book, self.options(), self.tools
+        values = {key: var.get().strip() for key, var in self.v_dt.items()}
+        if not values["title"]:
+            self._say_details("The book needs a title.", ui.ERROR)
+            return
+        cover = self.dt_cover
+        changes = {k: v for k, v in values.items() if v != self.dt_base[k]}
+        if cover:
+            changes["cover"] = cover
+        ours = core.is_ours(path)
+        original = core.original_of(path) if ours else path
+        if original:
+            key = os.path.normcase(original)
+            kept = dict(self.details.get(key, {}), **changes) if ours else changes
+            self.details.pop(key, None)
+            if kept:
+                self.details[key] = kept
+            try:
+                store.save_details(self.details)
+            except OSError as e:
+                self.log("Could not save the details: %s" % e, "warn")
+        finished = path if ours else core.output_path(path, o)
+        saved = "Saved. The details are added when you clean the book: press Start on the Run page."
+        if not os.path.isfile(finished):
+            self._say_details(saved, ui.OK)
+            return
+        rows = self._chosen(path)
+        self.runner = runner = core.Runner()
+        self._refresh_enabled()
+        self._say_details("Adding the details to the finished book…")
+
+        def work():
+            result, error, fits = None, "", True
+            try:
+                fits = ours or core.already_done(path, o, tools, runner, rows)
+                if fits:
+                    now = core.read_details(core.probe(finished, tools, runner))
+                    todo = {k: v for k, v in values.items() if v != now[k]}
+                    if cover:
+                        todo["cover"] = cover
+                    if todo:
+                        result = core.set_details(finished, todo, tools, runner,
+                                                  lambda t: self.q.put(lambda: self.log(t)))
+            except Exception as e:  # noqa: BLE001
+                error = str(e) or "Cancelled."
+
+            def show():
+                self.runner = None
+                name = os.path.basename(finished)
+                if error or (result and not result.ok):
+                    self._say_details("Not changed, and the finished book is as it was: "
+                                      + (error or " ".join(result.issues) or "cancelled."), ui.ERROR)
+                elif not fits:
+                    self._say_details(saved + " (%s doesn't fit this book, so it was left alone.)" % name, ui.WARN)
+                else:
+                    if ours:
+                        self.dt_base = values
+                    self._say_details("Done. %s has these details now. You don't need to clean it again." % name,
+                                      ui.OK)
+                self._refresh_enabled()
+            self.q.put(show)
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
 
     # ------------------------------------------------------------ Results page
     def _build_results(self, page):
@@ -1766,6 +2041,8 @@ class App(*((ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,))):
             self._pick_preview_book(self.preview_book)
         if tools and self.ch_book and not self.ch_length:
             self._pick_chapter_book(self.ch_book)
+        if tools and self.dt_book and self.dt_base is None:
+            self._pick_detail_book(self.dt_book)
 
     # ------------------------------------------------------------ window
     def _poll(self):

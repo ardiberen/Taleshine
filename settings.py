@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import time
+import uuid
 from dataclasses import asdict, fields
 
 import core
@@ -126,6 +127,24 @@ def load_chapters():
 
 def save_chapters(lists):
     _write("chapters.json", lists)
+
+
+def load_details():
+    """Changed book details: book path -> {"title": ..., "cover": picture file, ...}."""
+    data = _read("details.json", dict) or {}
+    return {path: {k: v for k, v in d.items() if k in (*core.DETAILS, "cover") and isinstance(v, str)}
+            for path, d in data.items() if isinstance(d, dict)}
+
+
+def save_details(details):
+    _write("details.json", details)
+
+
+def new_cover():
+    """Path for a picked cover, kept here so the picture itself can be moved or deleted."""
+    folder = os.path.join(app_dir(), "covers")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, uuid.uuid4().hex + ".jpg")
 
 
 def new_log():

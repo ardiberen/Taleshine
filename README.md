@@ -4,9 +4,15 @@
 
 It reduces rumble, boominess and hiss, sets an even volume, and keeps the chapters, cover and tags. It can also add chapters to a book that has none. Free, for Windows.
 
-Works with `.m4b` and `.m4a` files, and turns a folder of `.mp3` files into one `.m4b` with a chapter per file.
+Works with `.m4b` and `.m4a` files, and turns a folder of `.mp3` files into one `.m4b` with a chapter per file. If a folder could hold several books, the app asks.
 
 Your original files are never changed. Each cleaned book is saved as a new file starting with `CLEANED_`.
+
+![Cleaning a few books](docs/run.png)
+
+| Sound | Chapters | Details |
+|---|---|---|
+| ![Sound options](docs/audio.png) | ![Chapter list](docs/chapters.png) | ![Title, author and cover](docs/details.png) |
 
 ## Install
 
@@ -35,6 +41,10 @@ If a book has no chapters, the app asks when you press **Start**: it finds them,
 4. Press **Use these chapters**. A book that is already cleaned gets them right away, without cleaning it again. Otherwise they are added when you press **Start**.
 
 If you have a chapter list with times from the same recording, use **Paste a list…** instead.
+
+## Change the title, author or cover
+
+Open the **Details** page, pick the book, change what you like and press **Save details**. A book that is already cleaned gets them right away. Otherwise they are added when you press **Start**. Your original keeps its own.
 
 ## Updating
 
