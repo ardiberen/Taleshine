@@ -178,7 +178,7 @@ class Options:
     denoise_nr: float = 12.0       # dB of reduction; 12 is FFmpeg's default
     hum_on: bool = False
     buzz_on: bool = False
-    buzz_strength: int = 5         # 1 (gentle) to 10 (strong, can sound robotic)
+    buzz_strength: int = 6         # 1 (gentle) to 10 (strong, can sound robotic)
     hum_hz: int = 60               # mains frequency: 60 (Americas) or 50 (most other places)
     leveler_on: bool = False
     leveler: str = "medium"        # light, medium, strong
@@ -484,7 +484,7 @@ BUZZ_LINES = (18, 26, 30, 31, 32, 33, 34, 35, 36, 43, 44, 45, 48, 49, 73)
 BUZZ_LINES_STRONG = BUZZ_LINES + (13, 17, 20, 22, 23, 24, 25, 27, 28, 37, 39, 40, 41, 42, 47, 72)
 
 
-def buzz_filter(mains_hz, sample_rate, loudness, strength=5):
+def buzz_filter(mains_hz, sample_rate, loudness, strength=6):
     """Removes treble buzz where the voice does not cover it.
 
     Narrow cuts alone make a voice sound robotic. So what the cuts take out is kept in a second

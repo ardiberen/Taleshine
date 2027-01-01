@@ -26,7 +26,7 @@ def build_parser():
     p.add_argument("--even-out", default="", choices=("", *core.LEVELER), help="narrow loud/quiet gaps")
     p.add_argument("--hum", type=int, default=0, choices=(0, 50, 60), help="remove mains hum")
     p.add_argument("--buzz", type=int, default=0, choices=range(0, 11), metavar="1-10",
-                   help="remove mains buzz in the treble; 5 is a good start")
+                   help="remove mains buzz in the treble; 6 is a good start")
     p.add_argument("--no-highpass", action="store_true")
     p.add_argument("--no-lowmid", action="store_true")
     p.add_argument("--no-denoise", action="store_true")
@@ -49,7 +49,7 @@ def options_from(args, parser):
         highpass_on=not args.no_highpass, highpass_hz=args.highpass_hz,
         lowmid_on=not args.no_lowmid, lowmid_db=args.lowmid_db,
         denoise_on=not args.no_denoise, denoise_nr=args.denoise_nr,
-        hum_on=bool(args.hum), buzz_on=bool(args.buzz), buzz_strength=args.buzz or 5, hum_hz=args.hum or 60, leveler_on=bool(args.even_out),
+        hum_on=bool(args.hum), buzz_on=bool(args.buzz), buzz_strength=args.buzz or 6, hum_hz=args.hum or 60, leveler_on=bool(args.even_out),
         leveler=args.even_out or "medium", volume_mode=mode, volume_db=db, target_lufs=args.target,
         bitrate_kbps=args.bitrate, allow_above_source=args.allow_above_source,
         multicore=args.fast, jobs=args.jobs, repair_only=args.repair,

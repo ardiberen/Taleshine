@@ -370,7 +370,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(core.clean_filters(a.options()), "")
         self.assertEqual(a.v_preset.get(), "Volume only")
         a.apply_preset("Buzzy recording")
-        self.assertEqual((a.options().buzz_on, a.options().buzz_strength), (True, 5))
+        self.assertEqual((a.options().buzz_on, a.options().buzz_strength), (True, 6))
         a.v["buzz_strength"].set(8)
         self.assertEqual(a.options().buzz_strength, 8)
         self.assertEqual(a.v_preset.get(), "Custom")
